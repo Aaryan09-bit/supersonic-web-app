@@ -1,0 +1,117 @@
+{
+  "entities": {
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Authorized institute administrator record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "role", "createdAt"]
+    },
+    "InstituteBackupSnapshot": {
+      "title": "InstituteBackupSnapshot",
+      "description": "Cloud-synced metrics and summary snapshot for Super Sonic Computers Education.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "instituteName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "totalStudents": {
+          "type": "integer"
+        },
+        "totalTeachers": {
+          "type": "integer"
+        },
+        "totalQuestions": {
+          "type": "integer"
+        },
+        "totalExams": {
+          "type": "integer"
+        },
+        "averageScore": {
+          "type": "number"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "instituteName",
+        "totalStudents",
+        "totalTeachers",
+        "totalQuestions",
+        "totalExams",
+        "averageScore",
+        "syncedAt"
+      ]
+    },
+    "InstituteAnnouncement": {
+      "title": "InstituteAnnouncement",
+      "description": "Official exam schedule or institute notice created by an Admin.",
+      "type": "object",
+      "properties": {
+        "authorId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "audience": {
+          "type": "string",
+          "enum": ["all", "teachers", "students"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["authorId", "title", "body", "audience", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Authorized Super Sonic Computers Education administrators."
+    },
+    "/instituteSnapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/InstituteBackupSnapshot" },
+      "description": "Cloud-backed summary snapshots synchronized by Admin."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/InstituteAnnouncement" },
+      "description": "Institute announcements synchronized in real time."
+    }
+  }
+}

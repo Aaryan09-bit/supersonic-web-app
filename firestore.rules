@@ -1,0 +1,132 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'aghanghas08@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidAdminMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() > 0 && data.displayName.size() <= 120
+        && data.role == 'admin'
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSnapshot(data) {
+      return data.keys().hasAll([
+          'ownerId', 'instituteName', 'totalStudents', 'totalTeachers',
+          'totalQuestions', 'totalExams', 'averageScore', 'syncedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'instituteName', 'totalStudents', 'totalTeachers',
+          'totalQuestions', 'totalExams', 'averageScore', 'syncedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.instituteName is string && data.instituteName.size() > 0 && data.instituteName.size() <= 120
+        && data.totalStudents is int && data.totalStudents >= 0
+        && data.totalTeachers is int && data.totalTeachers >= 0
+        && data.totalQuestions is int && data.totalQuestions >= 0
+        && data.totalExams is int && data.totalExams >= 0
+        && data.averageScore is number && data.averageScore >= 0 && data.averageScore <= 100
+        && data.syncedAt is timestamp;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll(['authorId', 'title', 'body', 'audience', 'createdAt'])
+        && data.keys().hasOnly(['authorId', 'title', 'body', 'audience', 'createdAt'])
+        && isValidId(data.authorId)
+        && data.authorId == request.auth.uid
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 160
+        && data.body is string && data.body.size() > 0 && data.body.size() <= 1500
+        && data.audience in ['all', 'teachers', 'students']
+        && data.createdAt is timestamp;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isVerifiedUser() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list: if isAdmin() && resource.data.role == 'admin';
+      allow create: if isAdmin()
+        && isValidId(adminId)
+        && adminId == request.auth.uid
+        && isValidAdminMember(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(adminId)
+        && isValidAdminMember(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']);
+      allow delete: if isBootstrappedAdmin() && isValidId(adminId);
+    }
+
+    match /instituteSnapshots/{snapshotId} {
+      allow get: if isAdmin() && isValidId(snapshotId);
+      allow list: if isAdmin() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAdmin()
+        && isValidId(snapshotId)
+        && isValidSnapshot(incoming())
+        && incoming().syncedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(snapshotId)
+        && isValidSnapshot(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().syncedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'instituteName', 'totalStudents', 'totalTeachers',
+          'totalQuestions', 'totalExams', 'averageScore', 'syncedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(snapshotId);
+    }
+
+    match /announcements/{announcementId} {
+      allow get: if isVerifiedUser() && isValidId(announcementId);
+      allow list: if isVerifiedUser() && resource.data.audience in ['all', 'teachers', 'students'];
+      allow create: if isAdmin()
+        && isValidId(announcementId)
+        && isValidAnnouncement(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(announcementId)
+        && isValidAnnouncement(incoming())
+        && incoming().authorId == existing().authorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'audience']);
+      allow delete: if isAdmin() && isValidId(announcementId);
+    }
+  }
+}
