@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeft,
+  ChevronRight,
   LayoutDashboard,
+  BookOpen,
   Users,
   BarChart3,
   Search,
@@ -29,17 +32,22 @@ import type {
   ResultSummary,
   StudentRecord,
   Subject,
+  TeacherSubjectSummary,
 } from '../../types';
 import { PortalShell, type NavItem } from '../PortalShell';
 import { ResultDetailModal } from '../ResultDetailModal';
+import { SubjectIconBadge } from '../SubjectIconBadge';
 import { formatDuration } from '../../utils/examEngine';
 import {
   exportResultsToExcel,
   exportResultsToPdf,
 } from '../../utils/exportReports';
+import { usePortalNavigation } from '../../hooks/usePortalNavigation';
+import { useBranding } from '../../context/BrandingContext';
 
 const TEACHER_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'subjects', label: 'My Subjects', icon: BookOpen },
   { id: 'students', label: 'My Students', icon: Users },
   { id: 'results', label: 'Student Result Analysis', icon: BarChart3 },
 ];
@@ -57,7 +65,10 @@ export function TeacherPortal({
   darkMode,
   onToggleDarkMode,
 }: TeacherPortalProps) {
-  const [activeTab, setActiveTab] = useState('dashboard');
+  const { branding } = useBranding();
+  const nav = usePortalNavigation(TEACHER_NAV, 'dashboard');
+  const activeTab = nav.activeTab;
+
   const [dashData, setDashData] = useState<any | null>(null);
   const [students, setStudents] = useState<StudentRecord[]>([]);
   const [results, setResults] = useState<ResultSummary[]>([]);
@@ -76,6 +87,40 @@ export function TeacherPortal({
   // Detailed Question-Wise Report
   const [detailReport, setDetailReport] = useState<DetailedResultReport | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+
+  const hasUnsavedRemark = Boolean(selectedStudent && remarkText.trim().length > 0);
+
+  useEffect(() => {
+    nav.setIsDirty(hasUnsavedRemark);
+  }, [hasUnsavedRemark, nav.setIsDirty]);
+
+  useEffect(() => {
+    if (detailReport) {
+      nav.setSubView({
+        trail: selectedStudent
+          ? [selectedStudent.profile.fullName, 'Question Breakdown']
+          : ['Question Analysis', detailReport.studentName],
+        onClose: () => setDetailReport(null),
+      });
+    } else if (selectedStudent) {
+      nav.setSubView({
+        trail: ['Student Profile', selectedStudent.profile.fullName],
+        onClose: () => {
+          setSelectedStudent(null);
+          setRemarkText('');
+        },
+      });
+    } else {
+      nav.setSubView(null);
+    }
+  }, [detailReport, selectedStudent, nav.setSubView]);
+
+  function requestCloseStudentProfile() {
+    nav.guardAction(() => {
+      setSelectedStudent(null);
+      setRemarkText('');
+    }, hasUnsavedRemark);
+  }
 
   async function loadDashboard() {
     setLoading(true);
@@ -126,7 +171,7 @@ export function TeacherPortal({
   }
 
   useEffect(() => {
-    if (activeTab === 'dashboard') loadDashboard();
+    if (activeTab === 'dashboard' || activeTab === 'subjects') loadDashboard();
     else if (activeTab === 'students') loadStudents();
     else if (activeTab === 'results') loadResults();
   }, [activeTab, subjectFilter]);
@@ -182,7 +227,12 @@ export function TeacherPortal({
       portalLabel="Teacher Portal"
       navItems={TEACHER_NAV}
       activeTab={activeTab}
-      onSelectTab={setActiveTab}
+      onSelectTab={nav.navigateTo}
+      onBack={nav.goBack}
+      backDestinationLabel={nav.backDestinationLabel}
+      breadcrumbs={nav.breadcrumbs}
+      onBreadcrumbClick={nav.handleBreadcrumbClick}
+      unsavedModalProps={nav.unsavedModalProps}
       onLogout={onLogout}
       darkMode={darkMode}
       onToggleDarkMode={onToggleDarkMode}
@@ -281,7 +331,7 @@ export function TeacherPortal({
                           <Bar
                             dataKey="avgPercentage"
                             name="Avg Score %"
-                            fill="#2196F3"
+                            fill={branding.theme.primaryColor}
                             radius={[6, 6, 0, 0]}
                           />
                         </BarChart>
@@ -331,6 +381,71 @@ export function TeacherPortal({
                 </section>
               </div>
 
+              {/* Assigned Subjects Quick Overview (Section 13.F) */}
+              {Array.isArray(dashData.assignedSubjects) &&
+                dashData.assignedSubjects.length > 0 && (
+                  <section className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 space-y-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-base font-bold text-[#172B4D] dark:text-white">
+                          Assigned Subjects ({dashData.assignedSubjects.length})
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          Monitor student performance across subjects assigned to you
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => nav.navigateTo('subjects')}
+                        className="text-xs font-semibold text-[#2196F3] hover:underline whitespace-nowrap"
+                      >
+                        Open Subject Overview
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {(dashData.assignedSubjects as TeacherSubjectSummary[])
+                        .slice(0, 6)
+                        .map((sub) => (
+                          <div
+                            key={sub.id}
+                            className="p-4 rounded-xl bg-[#F8FBFF] dark:bg-slate-800/40 border border-[#E6F0FC] dark:border-slate-800 flex flex-col justify-between gap-3"
+                          >
+                            <div className="flex items-start gap-3">
+                              <SubjectIconBadge
+                                iconKey={sub.iconKey}
+                                subjectName={sub.name}
+                                size="sm"
+                              />
+                              <div className="min-w-0">
+                                <div className="text-sm font-bold text-[#172B4D] dark:text-white truncate">
+                                  {sub.name}
+                                </div>
+                                <div className="text-[11px] font-mono-tabular text-slate-500">
+                                  {sub.code} · {sub.course}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between text-xs pt-2 border-t border-[#E6F0FC] dark:border-slate-800">
+                              <span className="text-slate-500 font-mono-tabular">
+                                {sub.completedAttempts} attempt{sub.completedAttempts === 1 ? '' : 's'} · {sub.questionCount} Qs
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSubjectFilter(String(sub.id));
+                                  nav.navigateTo('results');
+                                }}
+                                className="font-semibold text-[#2196F3] hover:underline"
+                              >
+                                {sub.completedAttempts > 0 ? `${sub.avgPercentage}% avg` : 'View'}
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                    </div>
+                  </section>
+                )}
+
               {/* Recent Test Results */}
               <section className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800">
                 <div className="flex items-center justify-between mb-4">
@@ -339,7 +454,7 @@ export function TeacherPortal({
                   </h2>
                   <button
                     type="button"
-                    onClick={() => setActiveTab('results')}
+                    onClick={() => nav.navigateTo('results')}
                     className="text-xs font-semibold text-[#2196F3] hover:underline"
                   >
                     View All Analysis
@@ -402,6 +517,124 @@ export function TeacherPortal({
                   </table>
                 </div>
               </section>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* MY SUBJECTS TAB (Section 13.F) */}
+      {activeTab === 'subjects' && (
+        <div className="space-y-6">
+          {loading || !dashData ? (
+            <div className="h-48 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 animate-pulse" />
+          ) : (
+            <>
+              <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-base font-bold text-[#172B4D] dark:text-white">
+                    My Assigned Subjects ({(dashData.assignedSubjects || []).length})
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Track student examination scores, accuracy, and question banks across every subject assigned to you.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => nav.navigateTo('results')}
+                  className="px-3.5 py-2 text-xs font-semibold text-white bg-[#2196F3] hover:bg-[#1976D2] rounded-lg"
+                >
+                  Full Result Analysis
+                </button>
+              </div>
+
+              {(dashData.assignedSubjects || []).length === 0 ? (
+                <div className="p-10 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 text-center text-sm text-slate-500">
+                  No subjects have been assigned to your account yet. Contact the institute administrator.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {(dashData.assignedSubjects as TeacherSubjectSummary[]).map((sub) => (
+                    <article
+                      key={sub.id}
+                      className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 space-y-4"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0">
+                          <SubjectIconBadge iconKey={sub.iconKey} subjectName={sub.name} />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h3 className="text-base font-bold text-[#172B4D] dark:text-white truncate">
+                                {sub.name}
+                              </h3>
+                              <span className="text-xs font-mono-tabular font-semibold text-[#2196F3]">
+                                {sub.code}
+                              </span>
+                            </div>
+                            <div className="text-xs text-slate-500 mt-0.5">
+                              {sub.course} · {sub.isDirectlyAssigned ? 'Assigned Subject' : 'Student Activity'}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          className={`text-xs font-semibold ${
+                            sub.status === 'active'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-amber-600'
+                          }`}
+                        >
+                          {sub.status.charAt(0).toUpperCase() + sub.status.slice(1)}
+                        </span>
+                      </div>
+
+                      {sub.description && (
+                        <p className="text-xs text-slate-600 dark:text-slate-400">
+                          {sub.description}
+                        </p>
+                      )}
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        <div className="p-2.5 rounded-lg bg-[#F8FBFF] dark:bg-slate-800/50 border border-[#E6F0FC] dark:border-slate-800">
+                          <div className="text-[11px] text-slate-500">Completed</div>
+                          <div className="text-sm font-bold font-mono-tabular text-[#172B4D] dark:text-white">
+                            {sub.completedAttempts}
+                          </div>
+                        </div>
+                        <div className="p-2.5 rounded-lg bg-[#F8FBFF] dark:bg-slate-800/50 border border-[#E6F0FC] dark:border-slate-800">
+                          <div className="text-[11px] text-slate-500">Avg Score</div>
+                          <div className="text-sm font-bold font-mono-tabular text-[#2196F3]">
+                            {sub.completedAttempts > 0 ? `${sub.avgPercentage}%` : '—'}
+                          </div>
+                        </div>
+                        <div className="p-2.5 rounded-lg bg-[#F8FBFF] dark:bg-slate-800/50 border border-[#E6F0FC] dark:border-slate-800">
+                          <div className="text-[11px] text-slate-500">Accuracy</div>
+                          <div className="text-sm font-bold font-mono-tabular text-emerald-600">
+                            {sub.completedAttempts > 0 ? `${sub.avgAccuracy}%` : '—'}
+                          </div>
+                        </div>
+                        <div className="p-2.5 rounded-lg bg-[#F8FBFF] dark:bg-slate-800/50 border border-[#E6F0FC] dark:border-slate-800">
+                          <div className="text-[11px] text-slate-500">Question Bank</div>
+                          <div className="text-sm font-bold font-mono-tabular text-[#172B4D] dark:text-white">
+                            {sub.questionCount} Qs
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end pt-2 border-t border-[#EEF5FD] dark:border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSubjectFilter(String(sub.id));
+                            nav.navigateTo('results');
+                          }}
+                          className="text-xs font-semibold text-[#2196F3] hover:underline"
+                        >
+                          Monitor Student Results in {sub.name} →
+                        </button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -550,7 +783,9 @@ export function TeacherPortal({
               <button
                 type="button"
                 disabled={results.length === 0}
-                onClick={() => exportResultsToExcel(results, 'Teacher_Student_Results.xlsx')}
+                onClick={() =>
+                  exportResultsToExcel(results, 'Teacher_Student_Results.xlsx', branding)
+                }
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#F3F8FF] dark:bg-slate-800 border border-[#CBDDF5] dark:border-slate-700 rounded-lg disabled:opacity-50"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
@@ -560,7 +795,7 @@ export function TeacherPortal({
                 type="button"
                 disabled={results.length === 0}
                 onClick={() =>
-                  exportResultsToPdf(results, `Faculty Report — ${user.fullName}`)
+                  exportResultsToPdf(results, `Faculty Report — ${user.fullName}`, branding)
                 }
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#2196F3] rounded-lg disabled:opacity-50"
               >
@@ -647,7 +882,47 @@ export function TeacherPortal({
             aria-labelledby="teacher-student-profile-title"
             className="w-full max-w-5xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl my-4 overflow-hidden"
           >
-            <div className="px-6 py-5 border-b border-[#E6F0FC] dark:border-slate-800 flex items-start justify-between gap-4">
+            {/* Top-Left Back & Breadcrumb Bar */}
+            <div className="px-4 sm:px-6 py-3 border-b border-[#EEF5FD] dark:border-slate-800 bg-[#FAFCFF] dark:bg-slate-900/70 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={requestCloseStudentProfile}
+                  aria-label="Go back from student profile"
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#EBF5FF] dark:hover:bg-slate-700 text-xs font-semibold text-[#172B4D] dark:text-white shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-[#2196F3]" aria-hidden="true" />
+                  Back
+                </button>
+                <nav aria-label="Student profile breadcrumb" className="min-w-0 overflow-x-auto">
+                  <ol className="flex items-center gap-1.5 text-xs whitespace-nowrap">
+                    <li className="text-slate-500 dark:text-slate-400">Dashboard</li>
+                    <li className="inline-flex items-center gap-1.5">
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {activeTab === 'students' ? 'My Students' : 'Student Roster'}
+                      </span>
+                    </li>
+                    <li className="inline-flex items-center gap-1.5">
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                      <span className="font-semibold text-[#172B4D] dark:text-white">
+                        {selectedStudent.profile.fullName}
+                      </span>
+                    </li>
+                  </ol>
+                </nav>
+              </div>
+              <button
+                type="button"
+                onClick={requestCloseStudentProfile}
+                aria-label="Close student profile"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-4 sm:px-6 py-4 border-b border-[#E6F0FC] dark:border-slate-800 flex items-start justify-between gap-4">
               <div>
                 <div className="text-xs font-mono-tabular text-slate-500">
                   {selectedStudent.profile.studentCode} · {selectedStudent.profile.course}
@@ -659,14 +934,6 @@ export function TeacherPortal({
                   {selectedStudent.profile.fullName}
                 </h2>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedStudent(null)}
-                aria-label="Close student profile"
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100"
-              >
-                <X className="w-5 h-5" />
-              </button>
             </div>
 
             <div className="p-6 space-y-6 max-h-[78vh] overflow-y-auto">
@@ -858,6 +1125,11 @@ export function TeacherPortal({
         <ResultDetailModal
           report={detailReport}
           onClose={() => setDetailReport(null)}
+          breadcrumbTrail={
+            selectedStudent
+              ? ['Dashboard', 'My Students', selectedStudent.profile.fullName, 'Question Breakdown']
+              : ['Dashboard', 'Student Result Analysis', detailReport.studentName]
+          }
         />
       )}
     </PortalShell>

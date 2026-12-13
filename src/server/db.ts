@@ -2,18 +2,34 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { hashPassword } from './auth.ts';
-import { evaluateExamAttempt } from '../utils/examEngine.ts';
-import type { OptionKey } from '../types.ts';
+import { appCache } from './cache.ts';
+import { BatchedActivityLogger, type ActivityLogItem } from './jobQueue.ts';
+import {
+  isDeveloperSuperAdminEmail,
+  resolveDeveloperSuperAdminEmail,
+} from '../utils/adminRbac.ts';
 
-const dataDir = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+const customDbPath = process.env.DB_PATH?.trim();
+const dbPath = customDbPath
+  ? path.resolve(process.cwd(), customDbPath)
+  : path.join(path.resolve(process.cwd(), 'data'), 'supersonic.db');
+
+const dbDir = path.dirname(dbPath);
+if (!fs.existsSync(dbDir)) {
+  fs.mkdirSync(dbDir, { recursive: true });
 }
 
-const dbPath = path.join(dataDir, 'supersonic.db');
-export const sqlite = new Database(dbPath);
+export const DB_FILE_PATH = dbPath;
+export const sqlite = new Database(dbPath, { timeout: 10_000 });
 
+// High-concurrency SQLite WAL configuration for 500+ concurrent users
 sqlite.pragma('journal_mode = WAL');
+sqlite.pragma('synchronous = NORMAL');
+sqlite.pragma('busy_timeout = 10000');
+sqlite.pragma('cache_size = -64000'); // 64 MB page cache
+sqlite.pragma('temp_store = MEMORY');
+sqlite.pragma('mmap_size = 268435456'); // 256 MB memory-mapped I/O
+sqlite.pragma('wal_autocheckpoint = 2000');
 sqlite.pragma('foreign_keys = ON');
 
 // Initialize all 14+ relational tables
@@ -57,7 +73,20 @@ sqlite.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     code TEXT NOT NULL UNIQUE,
-    description TEXT DEFAULT ''
+    description TEXT DEFAULT '',
+    course TEXT NOT NULL DEFAULT 'All Courses',
+    icon_key TEXT NOT NULL DEFAULT 'monitor',
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'inactive', 'archived')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS teacher_subject_assignments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    teacher_id INTEGER NOT NULL REFERENCES teachers(id) ON DELETE CASCADE,
+    subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+    assigned_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(teacher_id, subject_id)
   );
 
   CREATE TABLE IF NOT EXISTS question_banks (
@@ -209,27 +238,290 @@ sqlite.exec(`
     value TEXT NOT NULL
   );
 
+  CREATE INDEX IF NOT EXISTS idx_users_role_active ON users(role, is_active);
+  CREATE INDEX IF NOT EXISTS idx_users_email_nocase ON users(email COLLATE NOCASE);
+  CREATE INDEX IF NOT EXISTS idx_students_user_id ON students(user_id);
+  CREATE INDEX IF NOT EXISTS idx_students_course ON students(course COLLATE NOCASE);
+  CREATE INDEX IF NOT EXISTS idx_teachers_user_id ON teachers(user_id);
   CREATE INDEX IF NOT EXISTS idx_questions_subject ON questions(subject_id);
   CREATE INDEX IF NOT EXISTS idx_questions_bank ON questions(bank_id);
-  CREATE INDEX IF NOT EXISTS idx_results_student ON results(student_id);
-  CREATE INDEX IF NOT EXISTS idx_results_exam ON results(examination_id);
-  CREATE INDEX IF NOT EXISTS idx_tsa_teacher ON teacher_student_assignments(teacher_id);
-  CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
+  CREATE INDEX IF NOT EXISTS idx_questions_published ON questions(is_published, subject_id);
+  CREATE INDEX IF NOT EXISTS idx_question_options_qid ON question_options(question_id, option_key);
+  CREATE INDEX IF NOT EXISTS idx_exams_published ON examinations(is_published, assignment_type);
+  CREATE INDEX IF NOT EXISTS idx_exams_pub_id ON examinations(is_published, id DESC, assignment_type, target_course);
+  CREATE INDEX IF NOT EXISTS idx_exam_questions_exam ON examination_questions(examination_id, question_order);
+  CREATE INDEX IF NOT EXISTS idx_exam_assignments_student ON examination_assignments(student_id, examination_id);
+  CREATE INDEX IF NOT EXISTS idx_student_exams_student_status ON student_examinations(student_id, status);
+  CREATE INDEX IF NOT EXISTS idx_student_exams_student_status_id ON student_examinations(student_id, status, id);
+  CREATE INDEX IF NOT EXISTS idx_student_exams_exam_stu_cov ON student_examinations(examination_id, student_id, id, status, started_at, submitted_at);
+  CREATE INDEX IF NOT EXISTS idx_student_exams_exam_status ON student_examinations(examination_id, status);
+  CREATE INDEX IF NOT EXISTS idx_student_answers_exam ON student_answers(student_examination_id);
+  CREATE INDEX IF NOT EXISTS idx_student_answers_exam_q_opt ON student_answers(student_examination_id, question_id, selected_option);
+  CREATE INDEX IF NOT EXISTS idx_student_answers_question ON student_answers(question_id);
+  CREATE INDEX IF NOT EXISTS idx_results_student ON results(student_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_results_student_metrics ON results(student_id, created_at DESC, percentage, accuracy, examination_id);
+  CREATE INDEX IF NOT EXISTS idx_results_attempt_cov ON results(student_examination_id, marks_obtained, percentage);
+  CREATE INDEX IF NOT EXISTS idx_results_exam ON results(examination_id, percentage);
+  CREATE INDEX IF NOT EXISTS idx_results_created_at ON results(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_tsa_teacher ON teacher_student_assignments(teacher_id, student_id);
+  CREATE INDEX IF NOT EXISTS idx_teacher_remarks_student ON teacher_remarks(student_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_activity_logs_created ON activity_logs(id DESC);
+  CREATE INDEX IF NOT EXISTS idx_pwd_resets_status ON password_reset_requests(status, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_tsub_teacher ON teacher_subject_assignments(teacher_id, subject_id);
+  CREATE INDEX IF NOT EXISTS idx_tsub_subject ON teacher_subject_assignments(subject_id, teacher_id);
 `);
 
+function migrateSubjectsSchema() {
+  const cols = sqlite
+    .prepare(`PRAGMA table_info(subjects)`)
+    .all() as Array<{ name: string }>;
+  const existing = new Set(cols.map((c) => c.name));
+
+  if (!existing.has('course')) {
+    sqlite.exec(`ALTER TABLE subjects ADD COLUMN course TEXT NOT NULL DEFAULT 'All Courses'`);
+  }
+  if (!existing.has('icon_key')) {
+    sqlite.exec(`ALTER TABLE subjects ADD COLUMN icon_key TEXT NOT NULL DEFAULT 'monitor'`);
+  }
+  if (!existing.has('status')) {
+    sqlite.exec(`ALTER TABLE subjects ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`);
+  }
+  if (!existing.has('created_at')) {
+    sqlite.exec(`ALTER TABLE subjects ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`);
+    sqlite.exec(`UPDATE subjects SET created_at = datetime('now') WHERE created_at = ''`);
+  }
+  if (!existing.has('updated_at')) {
+    sqlite.exec(`ALTER TABLE subjects ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`);
+    sqlite.exec(`UPDATE subjects SET updated_at = datetime('now') WHERE updated_at = ''`);
+  }
+
+  sqlite.exec(`
+    CREATE INDEX IF NOT EXISTS idx_subjects_status_course ON subjects(status, course);
+  `);
+}
+
+migrateSubjectsSchema();
+
+function migrateExamImportSchema() {
+  const qCols = sqlite
+    .prepare(`PRAGMA table_info(questions)`)
+    .all() as Array<{ name: string }>;
+  const existingQ = new Set(qCols.map((c) => c.name));
+
+  if (!existingQ.has('question_html')) {
+    sqlite.exec(`ALTER TABLE questions ADD COLUMN question_html TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!existingQ.has('image_url')) {
+    sqlite.exec(`ALTER TABLE questions ADD COLUMN image_url TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!existingQ.has('section_name')) {
+    sqlite.exec(`ALTER TABLE questions ADD COLUMN section_name TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!existingQ.has('marks')) {
+    sqlite.exec(`ALTER TABLE questions ADD COLUMN marks REAL NOT NULL DEFAULT 1`);
+  }
+  if (!existingQ.has('negative_marks')) {
+    sqlite.exec(`ALTER TABLE questions ADD COLUMN negative_marks REAL NOT NULL DEFAULT 0`);
+  }
+
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS question_explanations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      question_id INTEGER NOT NULL UNIQUE REFERENCES questions(id) ON DELETE CASCADE,
+      explanation_text TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'manual' CHECK(source IN ('manual', 'pdf', 'html', 'ai')),
+      status TEXT NOT NULL DEFAULT 'approved' CHECK(status IN ('approved', 'pending', 'rejected')),
+      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS performance_analytics (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_examination_id INTEGER NOT NULL UNIQUE REFERENCES student_examinations(id) ON DELETE CASCADE,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      examination_id INTEGER NOT NULL REFERENCES examinations(id) ON DELETE CASCADE,
+      weak_topics_json TEXT NOT NULL DEFAULT '[]',
+      strong_topics_json TEXT NOT NULL DEFAULT '[]',
+      subject_breakdown_json TEXT NOT NULL DEFAULT '[]',
+      suggestions_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS html_imports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      examination_id INTEGER REFERENCES examinations(id) ON DELETE SET NULL,
+      bank_id INTEGER REFERENCES question_banks(id) ON DELETE SET NULL,
+      exam_name TEXT NOT NULL,
+      original_filename TEXT NOT NULL DEFAULT 'pasted-exam.html',
+      subject_id INTEGER REFERENCES subjects(id) ON DELETE SET NULL,
+      chapter TEXT NOT NULL DEFAULT 'General',
+      test_series TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL DEFAULT '',
+      duration_minutes INTEGER NOT NULL DEFAULT 30,
+      marks_per_question REAL NOT NULL DEFAULT 1,
+      negative_marking REAL NOT NULL DEFAULT 0,
+      assignment_type TEXT NOT NULL DEFAULT 'all',
+      target_course TEXT,
+      target_student_ids_json TEXT NOT NULL DEFAULT '[]',
+      allow_answer_review INTEGER NOT NULL DEFAULT 1,
+      source_html TEXT NOT NULL DEFAULT '',
+      questions_json TEXT NOT NULL DEFAULT '[]',
+      question_count INTEGER NOT NULL DEFAULT 0,
+      verified_keys_count INTEGER NOT NULL DEFAULT 0,
+      import_status TEXT NOT NULL DEFAULT 'draft' CHECK(import_status IN ('draft', 'published', 'needs_review')),
+      imported_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      imported_by_name TEXT NOT NULL DEFAULT 'Institute Administrator',
+      imported_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS question_images (
+      id TEXT PRIMARY KEY,
+      mime_type TEXT NOT NULL,
+      data BLOB NOT NULL,
+      uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_qexp_status ON question_explanations(status, question_id);
+    CREATE INDEX IF NOT EXISTS idx_perf_student ON performance_analytics(student_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_html_imports_date ON html_imports(imported_at DESC);
+  `);
+}
+
+migrateExamImportSchema();
+
+function migrateTestSchedulingAndAttendanceSchema() {
+  const eCols = sqlite
+    .prepare(`PRAGMA table_info(examinations)`)
+    .all() as Array<{ name: string }>;
+  const existingE = new Set(eCols.map((c) => c.name));
+
+  if (!existingE.has('entry_window_minutes')) {
+    sqlite.exec(`ALTER TABLE examinations ADD COLUMN entry_window_minutes INTEGER NOT NULL DEFAULT 10`);
+  }
+  if (!existingE.has('enforce_entry_window')) {
+    sqlite.exec(`ALTER TABLE examinations ADD COLUMN enforce_entry_window INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!existingE.has('schedule_status')) {
+    sqlite.exec(`ALTER TABLE examinations ADD COLUMN schedule_status TEXT NOT NULL DEFAULT 'published'`);
+    sqlite.exec(`UPDATE examinations SET schedule_status = CASE WHEN is_published = 1 THEN 'published' ELSE 'draft' END`);
+  }
+  if (!existingE.has('cancelled_at')) {
+    sqlite.exec(`ALTER TABLE examinations ADD COLUMN cancelled_at TEXT`);
+  }
+  if (!existingE.has('cancelled_by')) {
+    sqlite.exec(`ALTER TABLE examinations ADD COLUMN cancelled_by INTEGER REFERENCES users(id) ON DELETE SET NULL`);
+  }
+  if (!existingE.has('cancel_reason')) {
+    sqlite.exec(`ALTER TABLE examinations ADD COLUMN cancel_reason TEXT NOT NULL DEFAULT ''`);
+  }
+
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS exam_attendance (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      examination_id INTEGER NOT NULL REFERENCES examinations(id) ON DELETE CASCADE,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      attendance_status TEXT NOT NULL CHECK(attendance_status IN ('present', 'in_progress', 'completed', 'absent')),
+      joined_at TEXT,
+      marked_absent_at TEXT,
+      marked_by TEXT NOT NULL DEFAULT 'system',
+      lock_reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(examination_id, student_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_exams_schedule_start ON examinations(schedule_status, is_published, start_date);
+    CREATE INDEX IF NOT EXISTS idx_exam_attendance_exam_status ON exam_attendance(examination_id, attendance_status);
+    CREATE INDEX IF NOT EXISTS idx_exam_attendance_student ON exam_attendance(student_id, examination_id);
+  `);
+
+  // Idempotently backfill exam_attendance for any pre-existing student_examinations attempts
+  sqlite.exec(`
+    INSERT OR IGNORE INTO exam_attendance (
+      examination_id, student_id, attendance_status, joined_at, marked_by, created_at, updated_at
+    )
+    SELECT
+      se.examination_id,
+      se.student_id,
+      CASE WHEN se.status = 'submitted' THEN 'completed' ELSE 'in_progress' END,
+      se.started_at,
+      'student',
+      se.started_at,
+      COALESCE(se.submitted_at, se.started_at)
+    FROM student_examinations se
+  `);
+}
+
+migrateTestSchedulingAndAttendanceSchema();
+
+// Prepared statements for hot utility lookups
+const getSettingStmt = sqlite.prepare('SELECT value FROM app_settings WHERE key = ?');
+const setSettingStmt = sqlite.prepare(
+  'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+);
+const insertActivityStmt = sqlite.prepare(
+  'INSERT INTO activity_logs (actor_user_id, actor_name, actor_role, action, details) VALUES (?, ?, ?, ?, ?)'
+);
+
+const flushActivityBatchTx = sqlite.transaction((items: ActivityLogItem[]) => {
+  for (const item of items) {
+    insertActivityStmt.run(
+      item.actorUserId,
+      item.actorName,
+      item.actorRole,
+      item.action,
+      item.details
+    );
+  }
+});
+
+const activityLogger = new BatchedActivityLogger(
+  (items) => flushActivityBatchTx(items),
+  250,
+  50
+);
+
+/**
+ * Retries a synchronous SQLite operation if SQLITE_BUSY / SQLITE_LOCKED occurs
+ * under extreme write contention.
+ */
+export function runWithDbRetry<T>(fn: () => T, maxRetries = 4): T {
+  let attempt = 0;
+  while (true) {
+    try {
+      return fn();
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      const msg = String(err?.message || '');
+      const isBusy =
+        code.includes('SQLITE_BUSY') ||
+        code.includes('SQLITE_LOCKED') ||
+        msg.includes('database is locked');
+      if (!isBusy || attempt >= maxRetries) {
+        throw err;
+      }
+      attempt++;
+      // Synchronous micro-spin yield is minimal because busy_timeout=10000 already handles locking
+    }
+  }
+}
+
 export function getSetting(key: string, defaultValue = ''): string {
-  const row = sqlite
-    .prepare('SELECT value FROM app_settings WHERE key = ?')
-    .get(key) as { value: string } | undefined;
-  return row ? row.value : defaultValue;
+  const cacheKey = `setting:${key}`;
+  const cached = appCache.get<string>(cacheKey);
+  if (cached !== undefined) return cached;
+  const row = getSettingStmt.get(key) as { value: string } | undefined;
+  const value = row ? row.value : defaultValue;
+  appCache.set(cacheKey, value, 30_000);
+  return value;
 }
 
 export function setSetting(key: string, value: string): void {
-  sqlite
-    .prepare(
-      'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-    )
-    .run(key, value);
+  runWithDbRetry(() => setSettingStmt.run(key, value));
+  appCache.set(`setting:${key}`, value, 30_000);
 }
 
 export function logActivity(
@@ -239,11 +531,43 @@ export function logActivity(
   action: string,
   details = ''
 ) {
-  sqlite
-    .prepare(
-      'INSERT INTO activity_logs (actor_user_id, actor_name, actor_role, action, details) VALUES (?, ?, ?, ?, ?)'
-    )
-    .run(actorUserId, actorName, actorRole, action, details);
+  activityLogger.push({
+    actorUserId,
+    actorName,
+    actorRole,
+    action,
+    details,
+  });
+}
+
+export function flushActivityLogs(): void {
+  activityLogger.flush();
+}
+
+export function getDbHealth() {
+  const start = performance.now();
+  const ping = sqlite.prepare('SELECT 1 as ok').get() as { ok: number };
+  const latencyMs = Number((performance.now() - start).toFixed(2));
+  const journalMode = sqlite.pragma('journal_mode', { simple: true });
+  const pageCount = Number(sqlite.pragma('page_count', { simple: true }) || 0);
+  const pageSize = Number(sqlite.pragma('page_size', { simple: true }) || 4096);
+  return {
+    connected: ping?.ok === 1,
+    latencyMs,
+    journalMode,
+    dbSizeMb: Number(((pageCount * pageSize) / (1024 * 1024)).toFixed(2)),
+    activityLogQueue: activityLogger.stats(),
+  };
+}
+
+export function closeDatabaseGracefully() {
+  try {
+    activityLogger.stop();
+    sqlite.pragma('wal_checkpoint(PASSIVE)');
+    sqlite.close();
+  } catch (err) {
+    console.error('[DB] Graceful close warning:', err);
+  }
 }
 
 function seedDatabaseIfEmpty() {
@@ -258,11 +582,16 @@ function seedDatabaseIfEmpty() {
     setSetting('institute_name', 'SUPER SONIC COMPUTERS EDUCATION');
     setSetting('admin_claimed', process.env.ADMIN_PASSWORD ? 'true' : 'false');
 
-    // 1. Seed Admin user (unclaimed until first-run setup unless ADMIN_PASSWORD env var is set)
+    // Initialize ONLY the primary Developer Super Admin account.
+    // No demo students, teachers, subjects/syllabus, questions, exams, or results are auto-seeded.
     const initialAdminHash = process.env.ADMIN_PASSWORD
       ? hashPassword(process.env.ADMIN_PASSWORD)
       : 'UNCLAIMED';
-    const adminRes = sqlite
+    const developerEmail = resolveDeveloperSuperAdminEmail(
+      process.env.DEVELOPER_SUPER_ADMIN_EMAIL
+    );
+
+    sqlite
       .prepare(
         `INSERT INTO users (username, password_hash, role, full_name, email, mobile)
          VALUES (?, ?, 'admin', ?, ?, ?)`
@@ -271,841 +600,887 @@ function seedDatabaseIfEmpty() {
         'admin',
         initialAdminHash,
         'Institute Administrator',
-        'aghanghas08@gmail.com',
+        developerEmail,
         '+91 98100 00001'
       );
-    const adminUserId = Number(adminRes.lastInsertRowid);
-
-    // 2. Seed Subjects
-    const subjectSeeds = [
-      ['Computer Fundamentals', 'CF-101', 'Hardware, OS, Memory Architecture & Binary Systems'],
-      ['MS Office & Excel', 'MSO-102', 'Word Processing, Formulas, Pivot Tables & Presentations'],
-      ['Python & C Programming', 'PRG-201', 'Algorithms, Data Structures, OOP & Problem Solving'],
-      ['Web Development', 'WEB-202', 'HTML5, CSS3, JavaScript, Responsive UI & APIs'],
-      ['Tally Prime & GST', 'TAL-105', 'Accounting Vouchers, Inventory, GST Returns & Payroll'],
-      ['Networking & Security', 'NET-301', 'TCP/IP, OSI Model, Firewalls & Cyber Hygiene'],
-    ];
-    const insertSub = sqlite.prepare(
-      'INSERT INTO subjects (name, code, description) VALUES (?, ?, ?)'
-    );
-    const subjectIds: Record<string, number> = {};
-    for (const [name, code, desc] of subjectSeeds) {
-      const r = insertSub.run(name, code, desc);
-      subjectIds[name] = Number(r.lastInsertRowid);
-    }
-
-    // 3. Seed Teachers (demo passwords hashed with scrypt)
-    const teacherPassHash = hashPassword('Teacher@123');
-    const teacherSeeds = [
-      {
-        username: 'TCH-1001',
-        code: 'TCH-1001',
-        fullName: 'Prof. Rajesh Sharma',
-        email: 'rajesh.sharma@supersonic.edu',
-        mobile: '+91 98210 44101',
-        dept: 'Programming & Web Systems',
-      },
-      {
-        username: 'TCH-1002',
-        code: 'TCH-1002',
-        fullName: 'Ms. Priya Verma',
-        email: 'priya.verma@supersonic.edu',
-        mobile: '+91 98210 44102',
-        dept: 'Office Automation & Tally',
-      },
-    ];
-    const teacherIds: number[] = [];
-    for (const t of teacherSeeds) {
-      const u = sqlite
-        .prepare(
-          `INSERT INTO users (username, password_hash, role, full_name, email, mobile)
-           VALUES (?, ?, 'teacher', ?, ?, ?)`
-        )
-        .run(t.username, teacherPassHash, t.fullName, t.email, t.mobile);
-      const tr = sqlite
-        .prepare(
-          `INSERT INTO teachers (user_id, teacher_code, department) VALUES (?, ?, ?)`
-        )
-        .run(Number(u.lastInsertRowid), t.code, t.dept);
-      teacherIds.push(Number(tr.lastInsertRowid));
-    }
-
-    // 4. Seed Students (6 students split across the 2 teachers)
-    const studentPassHash = hashPassword('Student@123');
-    const studentSeeds = [
-      {
-        code: 'SSC-2026-001',
-        fullName: 'Aarav Patel',
-        course: 'ADCA',
-        email: 'aarav.patel@student.supersonic.edu',
-        mobile: '+91 98711 20001',
-        teacherIdx: 0,
-      },
-      {
-        code: 'SSC-2026-002',
-        fullName: 'Ananya Deshmukh',
-        course: 'Python & Data Science',
-        email: 'ananya.d@student.supersonic.edu',
-        mobile: '+91 98711 20002',
-        teacherIdx: 0,
-      },
-      {
-        code: 'SSC-2026-003',
-        fullName: 'Rohan Malhotra',
-        course: 'Full-Stack Web Dev',
-        email: 'rohan.m@student.supersonic.edu',
-        mobile: '+91 98711 20003',
-        teacherIdx: 0,
-      },
-      {
-        code: 'SSC-2026-004',
-        fullName: 'Sneha Kulkarni',
-        course: 'DCA',
-        email: 'sneha.k@student.supersonic.edu',
-        mobile: '+91 98711 20004',
-        teacherIdx: 1,
-      },
-      {
-        code: 'SSC-2026-005',
-        fullName: 'Vikram Singh',
-        course: 'Tally Prime & GST',
-        email: 'vikram.s@student.supersonic.edu',
-        mobile: '+91 98711 20005',
-        teacherIdx: 1,
-      },
-      {
-        code: 'SSC-2026-006',
-        fullName: 'Meera Nair',
-        course: 'ADCA',
-        email: 'meera.nair@student.supersonic.edu',
-        mobile: '+91 98711 20006',
-        teacherIdx: 1,
-      },
-    ];
-    const studentIds: number[] = [];
-    const studentUserIds: number[] = [];
-    for (const s of studentSeeds) {
-      const u = sqlite
-        .prepare(
-          `INSERT INTO users (username, password_hash, role, full_name, email, mobile)
-           VALUES (?, ?, 'student', ?, ?, ?)`
-        )
-        .run(s.code, studentPassHash, s.fullName, s.email, s.mobile);
-      const uId = Number(u.lastInsertRowid);
-      studentUserIds.push(uId);
-      const sr = sqlite
-        .prepare(
-          `INSERT INTO students (user_id, student_code, course) VALUES (?, ?, ?)`
-        )
-        .run(uId, s.code, s.course);
-      const sId = Number(sr.lastInsertRowid);
-      studentIds.push(sId);
-      sqlite
-        .prepare(
-          `INSERT INTO teacher_student_assignments (teacher_id, student_id) VALUES (?, ?)`
-        )
-        .run(teacherIds[s.teacherIdx], sId);
-    }
-
-    // 5. Seed Question Banks & Questions
-    const bank1 = Number(
-      sqlite
-        .prepare(
-          `INSERT INTO question_banks (title, file_name, subject_id, uploaded_by)
-           VALUES (?, ?, ?, ?)`
-        )
-        .run(
-          'Computer Fundamentals & MS Office Question Set 2026',
-          'SSC_Fundamentals_2026.pdf',
-          subjectIds['Computer Fundamentals'],
-          adminUserId
-        ).lastInsertRowid
-    );
-    const bank2 = Number(
-      sqlite
-        .prepare(
-          `INSERT INTO question_banks (title, file_name, subject_id, uploaded_by)
-           VALUES (?, ?, ?, ?)`
-        )
-        .run(
-          'Python, Web & Networking Mastery Bank',
-          'SSC_Programming_Web_2026.pdf',
-          subjectIds['Python & C Programming'],
-          adminUserId
-        ).lastInsertRowid
-    );
-
-    interface SeedQ {
-      bankId: number;
-      subject: string;
-      chapter: string;
-      topic: string;
-      difficulty: 'easy' | 'medium' | 'hard';
-      num: number;
-      text: string;
-      options: [string, string, string, string];
-      correct: OptionKey;
-      explanation: string;
-    }
-
-    const qSeeds: SeedQ[] = [
-      // Bank 1: Fundamentals & MS Office (10 questions)
-      {
-        bankId: bank1,
-        subject: 'Computer Fundamentals',
-        chapter: 'Chapter 1: Architecture',
-        topic: 'CPU & Memory',
-        difficulty: 'easy',
-        num: 1,
-        text: 'Which memory is volatile and loses its stored contents immediately when power is turned off?',
-        options: ['ROM', 'RAM', 'SSD', 'Flash Memory'],
-        correct: 'B',
-        explanation: 'RAM (Random Access Memory) is volatile primary memory requiring continuous power to retain data.',
-      },
-      {
-        bankId: bank1,
-        subject: 'Computer Fundamentals',
-        chapter: 'Chapter 1: Architecture',
-        topic: 'CPU & Memory',
-        difficulty: 'easy',
-        num: 2,
-        text: 'What does ALU stand for inside a Central Processing Unit?',
-        options: [
-          'Arithmetic Logic Unit',
-          'Application Layer Utility',
-          'Automated Logic Update',
-          'Address Lookup Unit',
-        ],
-        correct: 'A',
-        explanation: 'The Arithmetic Logic Unit performs arithmetic calculations and bitwise/logical operations inside the CPU.',
-      },
-      {
-        bankId: bank1,
-        subject: 'Computer Fundamentals',
-        chapter: 'Chapter 2: Number Systems',
-        topic: 'Binary Conversion',
-        difficulty: 'medium',
-        num: 3,
-        text: 'What is the decimal equivalent of the binary number 10110?',
-        options: ['18', '20', '22', '26'],
-        correct: 'C',
-        explanation: '1×16 + 0×8 + 1×4 + 1×2 + 0×1 = 16 + 4 + 2 = 22.',
-      },
-      {
-        bankId: bank1,
-        subject: 'Computer Fundamentals',
-        chapter: 'Chapter 3: Operating Systems',
-        topic: 'OS Concepts',
-        difficulty: 'medium',
-        num: 4,
-        text: 'Which component of an operating system directly manages hardware resources and process scheduling?',
-        options: ['Shell', 'Kernel', 'Compiler', 'File Explorer'],
-        correct: 'B',
-        explanation: 'The kernel is the core part of an OS managing CPU scheduling, memory allocation, and hardware I/O.',
-      },
-      {
-        bankId: bank1,
-        subject: 'Computer Fundamentals',
-        chapter: 'Chapter 1: Architecture',
-        topic: 'Cache & Storage',
-        difficulty: 'hard',
-        num: 5,
-        text: 'Which type of memory sits closest to the CPU cores and offers the lowest access latency?',
-        options: ['DDR5 RAM', 'NVMe SSD', 'L1 Cache', 'Virtual Memory'],
-        correct: 'C',
-        explanation: 'L1 (Level 1) cache is built directly into each CPU core and delivers the fastest memory access speed.',
-      },
-      {
-        bankId: bank1,
-        subject: 'MS Office & Excel',
-        chapter: 'Chapter 4: Excel Formulas',
-        topic: 'Lookup Functions',
-        difficulty: 'easy',
-        num: 6,
-        text: 'In Microsoft Excel, every formula must begin with which character?',
-        options: ['#', '=', '@', '$'],
-        correct: 'B',
-        explanation: 'Excel formulas always start with an equals sign (=) to indicate a calculated expression.',
-      },
-      {
-        bankId: bank1,
-        subject: 'MS Office & Excel',
-        chapter: 'Chapter 4: Excel Formulas',
-        topic: 'Cell Referencing',
-        difficulty: 'medium',
-        num: 7,
-        text: 'Which cell reference locks both the column and the row when copying a formula in Excel?',
-        options: ['A1', '$A1', 'A$1', '$A$1'],
-        correct: 'D',
-        explanation: 'Placing a dollar sign before both the column letter and row number ($A$1) creates an absolute reference.',
-      },
-      {
-        bankId: bank1,
-        subject: 'MS Office & Excel',
-        chapter: 'Chapter 5: Data Analysis',
-        topic: 'Pivot Tables',
-        difficulty: 'medium',
-        num: 8,
-        text: 'Which Excel function counts only the cells in a range that meet a specific condition?',
-        options: ['COUNT', 'COUNTA', 'COUNTIF', 'SUMIF'],
-        correct: 'C',
-        explanation: 'COUNTIF(range, criteria) counts cells within a range that match the given condition.',
-      },
-      {
-        bankId: bank1,
-        subject: 'MS Office & Excel',
-        chapter: 'Chapter 6: Word & Shortcuts',
-        topic: 'Keyboard Shortcuts',
-        difficulty: 'easy',
-        num: 9,
-        text: 'Which keyboard shortcut opens the "Find and Replace" dialog in Microsoft Word?',
-        options: ['Ctrl + F', 'Ctrl + H', 'Ctrl + R', 'Ctrl + G'],
-        correct: 'B',
-        explanation: 'Ctrl + H directly opens the Replace tab of the Find and Replace dialog box in MS Word.',
-      },
-      {
-        bankId: bank1,
-        subject: 'Tally Prime & GST',
-        chapter: 'Chapter 1: Vouchers',
-        topic: 'Accounting Vouchers',
-        difficulty: 'medium',
-        num: 10,
-        text: 'In Tally Prime, which function key is used to record a Contra Voucher (cash/bank internal transfer)?',
-        options: ['F4', 'F5', 'F6', 'F8'],
-        correct: 'A',
-        explanation: 'F4 opens the Contra voucher in Tally Prime for cash deposits, cash withdrawals, and bank-to-bank transfers.',
-      },
-      // Bank 2: Python, Web Development & Networking (10 questions)
-      {
-        bankId: bank2,
-        subject: 'Python & C Programming',
-        chapter: 'Chapter 1: Python Basics',
-        topic: 'Data Types',
-        difficulty: 'easy',
-        num: 1,
-        text: 'Which of the following data types in Python is immutable?',
-        options: ['list', 'dict', 'set', 'tuple'],
-        correct: 'D',
-        explanation: 'A Python tuple cannot be modified after creation, unlike lists, dictionaries, and sets.',
-      },
-      {
-        bankId: bank2,
-        subject: 'Python & C Programming',
-        chapter: 'Chapter 2: Control Flow',
-        topic: 'Loops & Output',
-        difficulty: 'medium',
-        num: 2,
-        text: 'What is the output of `print(len([x for x in range(10) if x % 2 == 0]))` in Python?',
-        options: ['4', '5', '6', '10'],
-        correct: 'B',
-        explanation: 'Even numbers in range(10) are 0, 2, 4, 6, 8 — a total of 5 elements.',
-      },
-      {
-        bankId: bank2,
-        subject: 'Python & C Programming',
-        chapter: 'Chapter 3: C Pointers',
-        topic: 'Memory & Pointers',
-        difficulty: 'hard',
-        num: 3,
-        text: 'In the C programming language, which operator is used to obtain the memory address of a variable?',
-        options: ['*', '&', '->', '%'],
-        correct: 'B',
-        explanation: 'The unary address-of operator (&) returns the memory address of its operand in C.',
-      },
-      {
-        bankId: bank2,
-        subject: 'Python & C Programming',
-        chapter: 'Chapter 4: Functions',
-        topic: 'Recursion',
-        difficulty: 'medium',
-        num: 4,
-        text: 'Which data structure is primarily used by a runtime environment to manage function calls and recursion?',
-        options: ['Queue', 'Call Stack', 'Binary Tree', 'Hash Table'],
-        correct: 'B',
-        explanation: 'Each function invocation pushes a stack frame onto the LIFO Call Stack until the function returns.',
-      },
-      {
-        bankId: bank2,
-        subject: 'Web Development',
-        chapter: 'Chapter 1: HTML5 Semantics',
-        topic: 'Semantic Tags',
-        difficulty: 'easy',
-        num: 5,
-        text: 'Which HTML5 element is specifically intended to represent primary navigation links?',
-        options: ['<section>', '<nav>', '<aside>', '<header>'],
-        correct: 'B',
-        explanation: 'The <nav> semantic element defines a section of a page whose purpose is to provide navigation links.',
-      },
-      {
-        bankId: bank2,
-        subject: 'Web Development',
-        chapter: 'Chapter 2: CSS Layout',
-        topic: 'Flexbox & Grid',
-        difficulty: 'medium',
-        num: 6,
-        text: 'In CSS Flexbox, which property aligns flex items along the cross axis?',
-        options: ['justify-content', 'align-items', 'flex-direction', 'order'],
-        correct: 'B',
-        explanation: 'align-items aligns items along the cross axis, whereas justify-content distributes space along the main axis.',
-      },
-      {
-        bankId: bank2,
-        subject: 'Web Development',
-        chapter: 'Chapter 3: JavaScript',
-        topic: 'Async & Equality',
-        difficulty: 'medium',
-        num: 7,
-        text: 'In JavaScript, what does the strict equality operator (===) check?',
-        options: [
-          'Only value after type coercion',
-          'Both value and data type without coercion',
-          'Object memory reference only',
-          'Truthy equivalence',
-        ],
-        correct: 'B',
-        explanation: 'The === operator compares both value and type directly without performing implicit type conversion.',
-      },
-      {
-        bankId: bank2,
-        subject: 'Networking & Security',
-        chapter: 'Chapter 1: OSI Model',
-        topic: 'OSI Layers',
-        difficulty: 'medium',
-        num: 8,
-        text: 'At which layer of the OSI model do IP addresses and routers primarily operate?',
-        options: [
-          'Data Link Layer (Layer 2)',
-          'Network Layer (Layer 3)',
-          'Transport Layer (Layer 4)',
-          'Session Layer (Layer 5)',
-        ],
-        correct: 'B',
-        explanation: 'The Network Layer (Layer 3) handles logical IP addressing and packet routing between networks.',
-      },
-      {
-        bankId: bank2,
-        subject: 'Networking & Security',
-        chapter: 'Chapter 2: Protocols',
-        topic: 'Port Numbers',
-        difficulty: 'easy',
-        num: 9,
-        text: 'Which default TCP port number is used by HTTPS for encrypted web traffic?',
-        options: ['21', '22', '80', '443'],
-        correct: 'D',
-        explanation: 'HTTPS runs over TLS/SSL on TCP port 443 by default, whereas plain HTTP uses port 80.',
-      },
-      {
-        bankId: bank2,
-        subject: 'Networking & Security',
-        chapter: 'Chapter 3: Cyber Security',
-        topic: 'Web Security',
-        difficulty: 'hard',
-        num: 10,
-        text: 'Which technique is the most effective primary defense against SQL Injection attacks?',
-        options: [
-          'Client-side JavaScript validation only',
-          'Parameterized queries / prepared statements',
-          'Hiding database table names in CSS',
-          'Disabling HTTPS certificates',
-        ],
-        correct: 'B',
-        explanation: 'Parameterized queries separate SQL code from user-supplied data so input can never alter query structure.',
-      },
-    ];
-
-    const insertQ = sqlite.prepare(
-      `INSERT INTO questions (bank_id, subject_id, chapter, topic, difficulty, question_number, question_text, correct_option, explanation, is_published)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-    );
-    const insertOpt = sqlite.prepare(
-      `INSERT INTO question_options (question_id, option_key, option_text) VALUES (?, ?, ?)`
-    );
-
-    const bank1QIds: number[] = [];
-    const bank2QIds: number[] = [];
-    const questionCorrectMap = new Map<number, OptionKey>();
-
-    for (const q of qSeeds) {
-      const qr = insertQ.run(
-        q.bankId,
-        subjectIds[q.subject],
-        q.chapter,
-        q.topic,
-        q.difficulty,
-        q.num,
-        q.text,
-        q.correct,
-        q.explanation
-      );
-      const qId = Number(qr.lastInsertRowid);
-      questionCorrectMap.set(qId, q.correct);
-      const keys: OptionKey[] = ['A', 'B', 'C', 'D'];
-      keys.forEach((k, idx) => insertOpt.run(qId, k, q.options[idx]));
-      if (q.bankId === bank1) bank1QIds.push(qId);
-      else bank2QIds.push(qId);
-    }
-
-    // 6. Seed 3 Published Examinations
-    const pastStart = new Date(Date.now() - 1000 * 60 * 60 * 24 * 14).toISOString();
-    const futureEnd = new Date(Date.now() + 1000 * 60 * 60 * 24 * 45).toISOString();
-
-    const exam1Id = Number(
-      sqlite
-        .prepare(
-          `INSERT INTO examinations (title, description, subject_id, duration_minutes, marks_per_question, total_marks, negative_marking, start_date, end_date, assignment_type, is_published, allow_answer_review, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'all', 1, 1, ?)`
-        )
-        .run(
-          'Computer Fundamentals & MS Office Monthly Assessment',
-          'Covers CPU architecture, binary number systems, operating systems, Excel formulas, and Tally basics.',
-          subjectIds['Computer Fundamentals'],
-          25,
-          2,
-          bank1QIds.length * 2,
-          0,
-          pastStart,
-          futureEnd,
-          adminUserId
-        ).lastInsertRowid
-    );
-    bank1QIds.forEach((qId, idx) => {
-      sqlite
-        .prepare(
-          `INSERT INTO examination_questions (examination_id, question_id, question_order) VALUES (?, ?, ?)`
-        )
-        .run(exam1Id, qId, idx + 1);
-    });
-
-    const exam2Id = Number(
-      sqlite
-        .prepare(
-          `INSERT INTO examinations (title, description, subject_id, duration_minutes, marks_per_question, total_marks, negative_marking, start_date, end_date, assignment_type, is_published, allow_answer_review, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'all', 1, 1, ?)`
-        )
-        .run(
-          'Python, Web & Networking Mid-Term Test',
-          'Evaluates Python data structures, C pointers, HTML5/CSS3/JS fundamentals, OSI model, and cybersecurity.',
-          subjectIds['Python & C Programming'],
-          30,
-          1,
-          bank2QIds.length,
-          0.25,
-          pastStart,
-          futureEnd,
-          adminUserId
-        ).lastInsertRowid
-    );
-    bank2QIds.forEach((qId, idx) => {
-      sqlite
-        .prepare(
-          `INSERT INTO examination_questions (examination_id, question_id, question_order) VALUES (?, ?, ?)`
-        )
-        .run(exam2Id, qId, idx + 1);
-    });
-
-    // Exam 3: Fresh live assessment available for all students to take right now!
-    const exam3QIds = [
-      bank1QIds[0],
-      bank1QIds[2],
-      bank1QIds[5],
-      bank1QIds[6],
-      bank2QIds[0],
-      bank2QIds[4],
-      bank2QIds[7],
-      bank2QIds[8],
-    ];
-    const exam3Id = Number(
-      sqlite
-        .prepare(
-          `INSERT INTO examinations (title, description, subject_id, duration_minutes, marks_per_question, total_marks, negative_marking, start_date, end_date, assignment_type, is_published, allow_answer_review, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'all', 1, 1, ?)`
-        )
-        .run(
-          'Super Sonic All-Round IT Scholarship Mock Test',
-          'Mixed computer literacy, Excel, programming, and networking readiness exam. Auto-saves every answer.',
-          subjectIds['Computer Fundamentals'],
-          20,
-          1,
-          exam3QIds.length,
-          0,
-          pastStart,
-          futureEnd,
-          adminUserId
-        ).lastInsertRowid
-    );
-    exam3QIds.forEach((qId, idx) => {
-      sqlite
-        .prepare(
-          `INSERT INTO examination_questions (examination_id, question_id, question_order) VALUES (?, ?, ?)`
-        )
-        .run(exam3Id, qId, idx + 1);
-    });
-
-    // Helper to seed realistic completed attempts with exact question-wise evaluation
-    const seedCompletedAttempt = (
-      examId: number,
-      studentId: number,
-      qIds: number[],
-      marksPerQ: number,
-      negMark: number,
-      pattern: Array<'correct' | 'wrong' | 'skip'>,
-      timeSec: number,
-      daysAgo: number
-    ) => {
-      const submittedIso = new Date(
-        Date.now() - daysAgo * 86400 * 1000
-      ).toISOString();
-      const startedIso = new Date(
-        Date.now() - daysAgo * 86400 * 1000 - timeSec * 1000
-      ).toISOString();
-
-      const attemptId = Number(
-        sqlite
-          .prepare(
-            `INSERT INTO student_examinations (examination_id, student_id, status, started_at, submitted_at, time_taken_seconds)
-             VALUES (?, ?, 'submitted', ?, ?, ?)`
-          )
-          .run(examId, studentId, startedIso, submittedIso, timeSec)
-          .lastInsertRowid
-      );
-
-      const evalQuestions = qIds.map((qId) => ({
-        questionId: qId,
-        correctOption: questionCorrectMap.get(qId) ?? 'A',
-      }));
-
-      const wrongMap: Record<OptionKey, OptionKey> = {
-        A: 'B',
-        B: 'C',
-        C: 'D',
-        D: 'A',
-      };
-
-      const evalAnswers = qIds.map((qId, idx) => {
-        const correct = questionCorrectMap.get(qId) ?? 'A';
-        const outcome = pattern[idx % pattern.length];
-        return {
-          questionId: qId,
-          selectedOption:
-            outcome === 'correct'
-              ? correct
-              : outcome === 'wrong'
-              ? wrongMap[correct]
-              : null,
-        };
-      });
-
-      const evaluation = evaluateExamAttempt(evalQuestions, evalAnswers, {
-        marksPerQuestion: marksPerQ,
-        negativeMarking: negMark,
-      });
-
-      const insertAns = sqlite.prepare(
-        `INSERT INTO student_answers (student_examination_id, question_id, selected_option, is_marked_for_review, is_correct, marks_awarded, updated_at)
-         VALUES (?, ?, ?, 0, ?, ?, ?)`
-      );
-      for (const item of evaluation.items) {
-        insertAns.run(
-          attemptId,
-          item.questionId,
-          item.selectedOption,
-          item.status === 'correct' ? 1 : item.status === 'incorrect' ? 0 : null,
-          item.marksAwarded,
-          submittedIso
-        );
-      }
-
-      sqlite
-        .prepare(
-          `INSERT INTO results (student_examination_id, examination_id, student_id, total_questions, correct_count, incorrect_count, skipped_count, marks_obtained, total_marks, percentage, accuracy, time_taken_seconds, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          attemptId,
-          examId,
-          studentId,
-          evaluation.totalQuestions,
-          evaluation.correctCount,
-          evaluation.incorrectCount,
-          evaluation.skippedCount,
-          evaluation.marksObtained,
-          evaluation.totalMarks,
-          evaluation.percentage,
-          evaluation.accuracy,
-          timeSec,
-          submittedIso
-        );
-    };
-
-    // Seed varied realistic performance across students
-    // Student 1 (Aarav) - strong performer: 90% on Exam 1, 87.5% on Exam 2
-    seedCompletedAttempt(
-      exam1Id,
-      studentIds[0],
-      bank1QIds,
-      2,
-      0,
-      ['correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'wrong'],
-      980,
-      9
-    );
-    seedCompletedAttempt(
-      exam2Id,
-      studentIds[0],
-      bank2QIds,
-      1,
-      0.25,
-      ['correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'skip'],
-      1140,
-      4
-    );
-
-    // Student 2 (Ananya) - top scorer: 100% on Exam 1, 87.5% on Exam 2
-    seedCompletedAttempt(
-      exam1Id,
-      studentIds[1],
-      bank1QIds,
-      2,
-      0,
-      ['correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct'],
-      860,
-      8
-    );
-    seedCompletedAttempt(
-      exam2Id,
-      studentIds[1],
-      bank2QIds,
-      1,
-      0.25,
-      ['correct', 'correct', 'wrong', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct'],
-      1050,
-      3
-    );
-
-    // Student 3 (Rohan) - needs improvement in networking/pointers: 60% on Exam 1, 45% on Exam 2
-    seedCompletedAttempt(
-      exam1Id,
-      studentIds[2],
-      bank1QIds,
-      2,
-      0,
-      ['correct', 'correct', 'wrong', 'correct', 'wrong', 'correct', 'wrong', 'correct', 'correct', 'skip'],
-      1310,
-      7
-    );
-    seedCompletedAttempt(
-      exam2Id,
-      studentIds[2],
-      bank2QIds,
-      1,
-      0.25,
-      ['correct', 'correct', 'wrong', 'wrong', 'correct', 'correct', 'wrong', 'wrong', 'correct', 'skip'],
-      1520,
-      2
-    );
-
-    // Student 4 (Sneha) - solid performer under Teacher 2: 80% on Exam 1
-    seedCompletedAttempt(
-      exam1Id,
-      studentIds[3],
-      bank1QIds,
-      2,
-      0,
-      ['correct', 'correct', 'correct', 'correct', 'wrong', 'correct', 'correct', 'correct', 'correct', 'skip'],
-      1090,
-      6
-    );
-
-    // Student 5 (Vikram) - needs improvement under Teacher 2: 50% on Exam 1
-    seedCompletedAttempt(
-      exam1Id,
-      studentIds[4],
-      bank1QIds,
-      2,
-      0,
-      ['correct', 'wrong', 'wrong', 'correct', 'wrong', 'correct', 'wrong', 'skip', 'correct', 'correct'],
-      1400,
-      5
-    );
-
-    // Student 6 (Meera) - strong performer under Teacher 2: 90% on Exam 1
-    seedCompletedAttempt(
-      exam1Id,
-      studentIds[5],
-      bank1QIds,
-      2,
-      0,
-      ['correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'correct', 'skip', 'correct'],
-      920,
-      4
-    );
-
-    // 7. Seed Teacher Remarks
-    sqlite
-      .prepare(
-        `INSERT INTO teacher_remarks (teacher_id, student_id, remark) VALUES (?, ?, ?)`
-      )
-      .run(
-        teacherIds[0],
-        studentIds[0],
-        'Consistent accuracy across fundamentals and programming. Ready for advanced project modules.'
-      );
-    sqlite
-      .prepare(
-        `INSERT INTO teacher_remarks (teacher_id, student_id, remark) VALUES (?, ?, ?)`
-      )
-      .run(
-        teacherIds[0],
-        studentIds[2],
-        'Needs extra practice on C Pointers and OSI Model layers. Recommended 2 lab revision sessions this week.'
-      );
-    sqlite
-      .prepare(
-        `INSERT INTO teacher_remarks (teacher_id, student_id, remark) VALUES (?, ?, ?)`
-      )
-      .run(
-        teacherIds[1],
-        studentIds[4],
-        'Strong command of Tally vouchers; focus on Excel absolute references and binary conversion exercises.'
-      );
-
-    // 8. Seed Student Notifications for the active live exam
-    const insertNotif = sqlite.prepare(
-      `INSERT INTO notifications (user_id, title, message, type) VALUES (?, ?, ?, 'exam_assigned')`
-    );
-    for (const uId of studentUserIds) {
-      insertNotif.run(
-        uId,
-        'New Examination Assigned',
-        'Super Sonic All-Round IT Scholarship Mock Test (20 mins) is now open in your Examinations tab.'
-      );
-    }
-
-    // 9. Seed Initial Activity Logs
-    logActivity(
-      adminUserId,
-      'Institute Administrator',
-      'admin',
-      'Published Examination',
-      'Published "Super Sonic All-Round IT Scholarship Mock Test" to all students.'
-    );
-    logActivity(
-      adminUserId,
-      'Institute Administrator',
-      'admin',
-      'Uploaded PDF Question Bank',
-      'Extracted 10 structured MCQ questions from SSC_Programming_Web_2026.pdf.'
-    );
-    logActivity(
-      studentUserIds[1],
-      'Ananya Deshmukh',
-      'student',
-      'Submitted Examination',
-      'Completed Python, Web & Networking Mid-Term Test with 87.5%.'
-    );
   });
 
   tx();
 }
 
 seedDatabaseIfEmpty();
+
+function ensureBrandingTables() {
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS application_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      app_name TEXT NOT NULL DEFAULT 'Super Sonic Computers Education',
+      institute_name TEXT NOT NULL DEFAULT 'Super Sonic Computers Education',
+      tagline TEXT NOT NULL DEFAULT 'Learn, Practice, Perform & Succeed.',
+      login_page_title TEXT NOT NULL DEFAULT 'Super Sonic Computers Education',
+      footer_text TEXT NOT NULL DEFAULT '© Super Sonic Computers Education · Online Examination & Performance Platform',
+      sidebar_logo_size INTEGER NOT NULL DEFAULT 40,
+      login_logo_size INTEGER NOT NULL DEFAULT 52,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_by INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS theme_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      preset_id TEXT NOT NULL DEFAULT 'light-blue',
+      primary_color TEXT NOT NULL DEFAULT '#2196F3',
+      secondary_color TEXT NOT NULL DEFAULT '#1565C0',
+      background_color TEXT NOT NULL DEFAULT '#F3F8FF',
+      sidebar_color TEXT NOT NULL DEFAULT '#FFFFFF',
+      header_color TEXT NOT NULL DEFAULT '#FFFFFF',
+      button_color TEXT NOT NULL DEFAULT '#2196F3',
+      button_hover_color TEXT NOT NULL DEFAULT '#1976D2',
+      card_background_color TEXT NOT NULL DEFAULT '#FFFFFF',
+      text_color TEXT NOT NULL DEFAULT '#334E68',
+      heading_color TEXT NOT NULL DEFAULT '#172B4D',
+      border_color TEXT NOT NULL DEFAULT '#DCE8F8',
+      active_menu_color TEXT NOT NULL DEFAULT '#EBF5FF',
+      login_background_color TEXT NOT NULL DEFAULT '#F3F8FF',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_by INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS branding_assets (
+      kind TEXT PRIMARY KEY CHECK (kind IN ('logo', 'favicon')),
+      mime_type TEXT NOT NULL,
+      file_name TEXT NOT NULL DEFAULT '',
+      data BLOB NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  sqlite
+    .prepare(
+      `INSERT OR IGNORE INTO application_settings (id) VALUES (1)`
+    )
+    .run();
+  sqlite
+    .prepare(
+      `INSERT OR IGNORE INTO theme_settings (id) VALUES (1)`
+    )
+    .run();
+}
+
+ensureBrandingTables();
+
+function migrateActivityLogsSchema() {
+  const cols = sqlite
+    .prepare(`PRAGMA table_info(activity_logs)`)
+    .all() as Array<{ name: string }>;
+  const existing = new Set(cols.map((c) => c.name));
+
+  // Temporarily drop immutability update trigger only during one-time schema backfill if new columns are missing
+  const needsColumnMigration =
+    !existing.has('actor_identifier') ||
+    !existing.has('action_type') ||
+    !existing.has('module') ||
+    !existing.has('entity_type') ||
+    !existing.has('entity_id') ||
+    !existing.has('entity_label') ||
+    !existing.has('before_data_json') ||
+    !existing.has('after_data_json') ||
+    !existing.has('ip_address') ||
+    !existing.has('device_info') ||
+    !existing.has('status') ||
+    !existing.has('restore_snapshot_id');
+
+  if (needsColumnMigration) {
+    sqlite.exec(`DROP TRIGGER IF EXISTS prevent_activity_logs_update;`);
+  }
+
+  if (!existing.has('actor_identifier')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN actor_identifier TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!existing.has('action_type')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN action_type TEXT NOT NULL DEFAULT 'UPDATED'`);
+  }
+  if (!existing.has('module')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN module TEXT NOT NULL DEFAULT 'System'`);
+  }
+  if (!existing.has('entity_type')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN entity_type TEXT DEFAULT NULL`);
+  }
+  if (!existing.has('entity_id')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN entity_id TEXT DEFAULT NULL`);
+  }
+  if (!existing.has('entity_label')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN entity_label TEXT DEFAULT NULL`);
+  }
+  if (!existing.has('before_data_json')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN before_data_json TEXT DEFAULT NULL`);
+  }
+  if (!existing.has('after_data_json')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN after_data_json TEXT DEFAULT NULL`);
+  }
+  if (!existing.has('ip_address')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN ip_address TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!existing.has('device_info')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN device_info TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!existing.has('status')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN status TEXT NOT NULL DEFAULT 'success'`);
+  }
+  if (!existing.has('restore_snapshot_id')) {
+    sqlite.exec(`ALTER TABLE activity_logs ADD COLUMN restore_snapshot_id INTEGER DEFAULT NULL`);
+  }
+
+  if (needsColumnMigration) {
+    // One-time backfill for legacy activity_logs rows before immutability triggers are attached
+    sqlite.exec(`
+      UPDATE activity_logs
+      SET actor_identifier = COALESCE(
+            (SELECT u.username FROM users u WHERE u.id = activity_logs.actor_user_id),
+            CASE WHEN actor_role = 'admin' THEN 'admin' ELSE 'system' END
+          ),
+          action_type = CASE
+            WHEN LOWER(action) LIKE '%delete%' OR LOWER(action) LIKE '%remove%' THEN 'DELETED'
+            WHEN LOWER(action) LIKE '%create%' OR LOWER(action) LIKE '%add%' OR LOWER(action) LIKE '%bulk%' THEN 'ADDED'
+            WHEN LOWER(action) LIKE '%publish%' THEN 'PUBLISHED'
+            WHEN LOWER(action) LIKE '%upload%' THEN 'UPLOADED'
+            WHEN LOWER(action) LIKE '%sign in%' OR LOWER(action) LIKE '%login%' THEN 'LOGIN'
+            WHEN LOWER(action) LIKE '%reset%' THEN 'RESET'
+            ELSE 'UPDATED'
+          END,
+          module = CASE
+            WHEN LOWER(action) LIKE '%student%' THEN 'Students'
+            WHEN LOWER(action) LIKE '%teacher%' THEN 'Teachers'
+            WHEN LOWER(action) LIKE '%subject%' THEN 'Subjects'
+            WHEN LOWER(action) LIKE '%question%' THEN 'Question Bank'
+            WHEN LOWER(action) LIKE '%exam%' THEN 'Examinations'
+            WHEN LOWER(action) LIKE '%brand%' OR LOWER(action) LIKE '%logo%' OR LOWER(action) LIKE '%theme%' THEN 'Appearance & Branding'
+            WHEN LOWER(action) LIKE '%password%' OR LOWER(action) LIKE '%sign in%' OR LOWER(action) LIKE '%claim%' THEN 'Authentication'
+            WHEN LOWER(action) LIKE '%setting%' THEN 'Settings'
+            ELSE 'System'
+          END
+      WHERE actor_identifier = '' OR module = 'System';
+    `);
+  }
+
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS deleted_record_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entity_type TEXT NOT NULL CHECK(entity_type IN ('student', 'teacher', 'subject', 'question', 'examination', 'branding_asset')),
+      entity_id TEXT NOT NULL,
+      entity_label TEXT NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      deleted_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      deleted_by_name TEXT NOT NULL,
+      deleted_by_role TEXT NOT NULL,
+      deleted_at TEXT NOT NULL DEFAULT (datetime('now')),
+      restored_at TEXT DEFAULT NULL,
+      restored_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      restored_by_name TEXT DEFAULT NULL,
+      restored_entity_id TEXT DEFAULT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_filters ON activity_logs(actor_role, action_type, module, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_action_type ON activity_logs(action_type, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_status ON activity_logs(status, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_deleted_snapshots_type ON deleted_record_snapshots(entity_type, restored_at, id DESC);
+
+    -- Enforce database-level append-only immutability on activity_logs.
+    -- Only allows SQLite's own ON DELETE SET NULL foreign key cascade on actor_user_id when a user row is removed.
+    CREATE TRIGGER IF NOT EXISTS prevent_activity_logs_update
+    BEFORE UPDATE ON activity_logs
+    WHEN NOT (
+      NEW.actor_user_id IS NULL
+      AND OLD.actor_user_id IS NOT NULL
+      AND NEW.actor_name = OLD.actor_name
+      AND NEW.actor_identifier = OLD.actor_identifier
+      AND NEW.actor_role = OLD.actor_role
+      AND NEW.action_type = OLD.action_type
+      AND NEW.action = OLD.action
+      AND NEW.module = OLD.module
+      AND NEW.details = OLD.details
+      AND NEW.created_at = OLD.created_at
+      AND COALESCE(NEW.before_data_json, '') = COALESCE(OLD.before_data_json, '')
+      AND COALESCE(NEW.after_data_json, '') = COALESCE(OLD.after_data_json, '')
+      AND NEW.ip_address = OLD.ip_address
+      AND NEW.device_info = OLD.device_info
+      AND NEW.status = OLD.status
+      AND COALESCE(NEW.restore_snapshot_id, -1) = COALESCE(OLD.restore_snapshot_id, -1)
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'Audit trail logs are strictly immutable and cannot be modified.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS prevent_activity_logs_delete
+    BEFORE DELETE ON activity_logs
+    BEGIN
+      SELECT RAISE(ABORT, 'Audit trail logs are strictly immutable and cannot be deleted.');
+    END;
+  `);
+}
+
+migrateActivityLogsSchema();
+
+function migrateMultiAdminSchema() {
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS admin_accounts (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      admin_code TEXT NOT NULL UNIQUE,
+      is_super_admin INTEGER NOT NULL DEFAULT 0,
+      data_scope TEXT NOT NULL DEFAULT 'own' CHECK(data_scope IN ('all', 'own')),
+      department TEXT NOT NULL DEFAULT 'Administration',
+      designation TEXT NOT NULL DEFAULT 'Administrator',
+      bio TEXT NOT NULL DEFAULT '',
+      last_login_at TEXT,
+      last_login_ip TEXT NOT NULL DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_module_permissions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      module_key TEXT NOT NULL,
+      can_view INTEGER NOT NULL DEFAULT 0,
+      can_add INTEGER NOT NULL DEFAULT 0,
+      can_edit INTEGER NOT NULL DEFAULT 0,
+      can_delete INTEGER NOT NULL DEFAULT 0,
+      can_publish INTEGER NOT NULL DEFAULT 0,
+      can_manage INTEGER NOT NULL DEFAULT 0,
+      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(user_id, module_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_preferences (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      dashboard_layout TEXT NOT NULL DEFAULT 'standard',
+      theme_mode TEXT NOT NULL DEFAULT 'light' CHECK(theme_mode IN ('light', 'dark')),
+      default_landing_page TEXT NOT NULL DEFAULT 'dashboard',
+      language TEXT NOT NULL DEFAULT 'en',
+      table_density TEXT NOT NULL DEFAULT 'comfortable',
+      table_rows_per_page INTEGER NOT NULL DEFAULT 20,
+      show_creator_column INTEGER NOT NULL DEFAULT 1,
+      notifications_json TEXT NOT NULL DEFAULT '{"emailAlerts":true,"examScheduled":true,"absentAlerts":true,"passwordResetRequests":true,"securityAlerts":true,"dailyDigest":false}',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_admin_accounts_super ON admin_accounts(is_super_admin);
+    CREATE INDEX IF NOT EXISTS idx_admin_perms_user ON admin_module_permissions(user_id, module_key);
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_actor_user ON activity_logs(actor_user_id, id DESC);
+  `);
+
+  const addColumnIfMissing = (table: string, col: string, definition: string) => {
+    const cols = sqlite
+      .prepare(`PRAGMA table_info(${table})`)
+      .all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (!existing.has(col)) {
+      sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${definition}`);
+    }
+  };
+
+  addColumnIfMissing('subjects', 'created_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('subjects', 'updated_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('students', 'created_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('students', 'updated_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('teachers', 'created_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('teachers', 'updated_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('questions', 'created_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('questions', 'updated_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('examinations', 'updated_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('results', 'updated_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+
+  sqlite.exec(`
+    CREATE INDEX IF NOT EXISTS idx_subjects_created_by ON subjects(created_by);
+    CREATE INDEX IF NOT EXISTS idx_students_created_by ON students(created_by);
+    CREATE INDEX IF NOT EXISTS idx_teachers_created_by ON teachers(created_by);
+    CREATE INDEX IF NOT EXISTS idx_questions_created_by ON questions(created_by);
+    CREATE INDEX IF NOT EXISTS idx_examinations_created_by ON examinations(created_by);
+  `);
+
+  // Ensure every existing admin user has an admin_accounts + admin_preferences row,
+  // and strictly enforce that ONLY the authorized developer email holds Super Admin status.
+  const configuredDeveloperEmail = resolveDeveloperSuperAdminEmail(
+    process.env.DEVELOPER_SUPER_ADMIN_EMAIL
+  );
+
+  const adminUsers = sqlite
+    .prepare(`SELECT id, username, email, created_at FROM users WHERE role = 'admin' ORDER BY id ASC`)
+    .all() as Array<{ id: number; username: string; email: string | null; created_at: string }>;
+
+  const ALL_MODULES = [
+    'subjects',
+    'students',
+    'teachers',
+    'tests',
+    'test_scheduling',
+    'question_papers',
+    'attendance',
+    'results',
+    'reports',
+    'settings',
+    'audit_logs',
+  ];
+
+  const insertAdminAccount = sqlite.prepare(
+    `INSERT OR IGNORE INTO admin_accounts (
+       user_id, admin_code, is_super_admin, data_scope, department, designation, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+  );
+  const insertAdminPref = sqlite.prepare(
+    `INSERT OR IGNORE INTO admin_preferences (user_id) VALUES (?)`
+  );
+  const insertAdminPerm = sqlite.prepare(
+    `INSERT OR IGNORE INTO admin_module_permissions (
+       user_id, module_key, can_view, can_add, can_edit, can_delete, can_publish, can_manage
+     ) VALUES (?, ?, 1, 1, 1, 1, 1, 1)`
+  );
+  const promoteDeveloperAdmin = sqlite.prepare(
+    `UPDATE admin_accounts
+     SET is_super_admin = 1, data_scope = 'all', updated_at = datetime('now')
+     WHERE user_id = ?`
+  );
+  const demoteNonDeveloperAdmin = sqlite.prepare(
+    `UPDATE admin_accounts
+     SET is_super_admin = 0, updated_at = datetime('now')
+     WHERE user_id = ? AND is_super_admin != 0`
+  );
+
+  const upsertFullAdminPerm = sqlite.prepare(
+    `INSERT INTO admin_module_permissions (
+       user_id, module_key, can_view, can_add, can_edit, can_delete, can_publish, can_manage, updated_at
+     ) VALUES (?, ?, 1, 1, 1, 1, 1, 1, datetime('now'))
+     ON CONFLICT(user_id, module_key) DO UPDATE SET
+       can_view = 1, can_add = 1, can_edit = 1, can_delete = 1, can_publish = 1, can_manage = 1,
+       updated_at = datetime('now')`
+  );
+  const needsFullAccessUpgrade = getSetting('admin_full_access_upgraded_v1') !== 'true';
+
+  let primarySuperAdminId: number | null = null;
+  for (let i = 0; i < adminUsers.length; i++) {
+    const u = adminUsers[i];
+    const isDeveloper = isDeveloperSuperAdminEmail(u.email, configuredDeveloperEmail);
+    const code = isDeveloper ? 'SADM-001' : `ADM-${1000 + i + 1}`;
+
+    insertAdminAccount.run(
+      u.id,
+      code,
+      isDeveloper ? 1 : 0,
+      'all',
+      isDeveloper ? 'Executive Administration' : 'Administration',
+      isDeveloper ? 'Super Administrator' : 'Administrator',
+      u.created_at || new Date().toISOString()
+    );
+    insertAdminPref.run(u.id);
+
+    if (isDeveloper) {
+      promoteDeveloperAdmin.run(u.id);
+      for (const mod of ALL_MODULES) {
+        insertAdminPerm.run(u.id, mod);
+      }
+      primarySuperAdminId = u.id;
+    } else {
+      // Strictly revoke any stray or tampered is_super_admin flag on non-developer accounts
+      demoteNonDeveloperAdmin.run(u.id);
+
+      const permCount = (
+        sqlite
+          .prepare(`SELECT COUNT(*) as c FROM admin_module_permissions WHERE user_id = ?`)
+          .get(u.id) as { c: number }
+      ).c;
+
+      // Upgrade existing regular admins (one-time migration) or any admin with zero module rows
+      // so every regular Admin has full access to all 11 modules & institute settings (excluding Super Admin Control).
+      if (needsFullAccessUpgrade || permCount === 0) {
+        for (const mod of ALL_MODULES) {
+          upsertFullAdminPerm.run(u.id, mod);
+        }
+        sqlite
+          .prepare(
+            `UPDATE admin_preferences
+             SET default_landing_page = 'dashboard', updated_at = datetime('now')
+             WHERE user_id = ? AND default_landing_page = 'preferences'`
+          )
+          .run(u.id);
+      }
+    }
+  }
+
+  if (needsFullAccessUpgrade) {
+    setSetting('admin_full_access_upgraded_v1', 'true');
+  }
+
+  if (!primarySuperAdminId) {
+    primarySuperAdminId = adminUsers[0]?.id ?? null;
+  }
+
+  // Backfill NULL created_by columns to primary super admin so existing seeded data has clean attribution
+  if (primarySuperAdminId) {
+    sqlite.prepare(`UPDATE subjects SET created_by = ? WHERE created_by IS NULL`).run(primarySuperAdminId);
+    sqlite.prepare(`UPDATE students SET created_by = ? WHERE created_by IS NULL`).run(primarySuperAdminId);
+    sqlite.prepare(`UPDATE teachers SET created_by = ? WHERE created_by IS NULL`).run(primarySuperAdminId);
+    sqlite.prepare(`UPDATE questions SET created_by = ? WHERE created_by IS NULL`).run(primarySuperAdminId);
+    sqlite.prepare(`UPDATE examinations SET created_by = ? WHERE created_by IS NULL`).run(primarySuperAdminId);
+  }
+}
+
+migrateMultiAdminSchema();
+
+// =========================================================================
+// MULTI-TENANT INDEPENDENT WORKSPACE ISOLATION (admin_id EVERYWHERE)
+// =========================================================================
+
+export function getPrimarySuperAdminId(): number {
+  const row = sqlite
+    .prepare(
+      `SELECT u.id
+       FROM users u
+       LEFT JOIN admin_accounts aa ON aa.user_id = u.id
+       WHERE u.role = 'admin'
+       ORDER BY COALESCE(aa.is_super_admin, 0) DESC, u.id ASC
+       LIMIT 1`
+    )
+    .get() as { id: number } | undefined;
+  return Number(row?.id || 1);
+}
+
+function migrateMultiTenantWorkspaceIsolation() {
+  const primarySuperAdminId = getPrimarySuperAdminId();
+
+  // 1. Create per-admin independent settings, branding, theme, and uploaded branding asset tables
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS admin_settings (
+      admin_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      key TEXT NOT NULL,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (admin_id, key)
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_application_settings (
+      admin_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      app_name TEXT NOT NULL DEFAULT 'Super Sonic Computers Education',
+      institute_name TEXT NOT NULL DEFAULT 'Super Sonic Computers Education',
+      tagline TEXT NOT NULL DEFAULT 'Learn, Practice, Perform & Succeed.',
+      login_page_title TEXT NOT NULL DEFAULT 'Super Sonic Computers Education',
+      footer_text TEXT NOT NULL DEFAULT '© Super Sonic Computers Education · Online Examination & Performance Platform',
+      sidebar_logo_size INTEGER NOT NULL DEFAULT 40,
+      login_logo_size INTEGER NOT NULL DEFAULT 52,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_by INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_theme_settings (
+      admin_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      preset_id TEXT NOT NULL DEFAULT 'light-blue',
+      primary_color TEXT NOT NULL DEFAULT '#2196F3',
+      secondary_color TEXT NOT NULL DEFAULT '#1565C0',
+      background_color TEXT NOT NULL DEFAULT '#F3F8FF',
+      sidebar_color TEXT NOT NULL DEFAULT '#FFFFFF',
+      header_color TEXT NOT NULL DEFAULT '#FFFFFF',
+      button_color TEXT NOT NULL DEFAULT '#2196F3',
+      button_hover_color TEXT NOT NULL DEFAULT '#1976D2',
+      card_background_color TEXT NOT NULL DEFAULT '#FFFFFF',
+      text_color TEXT NOT NULL DEFAULT '#334E68',
+      heading_color TEXT NOT NULL DEFAULT '#172B4D',
+      border_color TEXT NOT NULL DEFAULT '#DCE8F8',
+      active_menu_color TEXT NOT NULL DEFAULT '#EBF5FF',
+      login_background_color TEXT NOT NULL DEFAULT '#F3F8FF',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_by INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_branding_assets (
+      admin_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('logo', 'favicon')),
+      mime_type TEXT NOT NULL,
+      file_name TEXT NOT NULL DEFAULT '',
+      data BLOB NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (admin_id, kind)
+    );
+  `);
+
+  const addColIfMissing = (table: string, col: string, definition: string) => {
+    const cols = sqlite
+      .prepare(`PRAGMA table_info(${table})`)
+      .all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (!existing.has(col)) {
+      sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${definition}`);
+      return true;
+    }
+    return false;
+  };
+
+  // 2. Add admin_id tenant column to every operational table
+  addColIfMissing('students', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+  addColIfMissing('teachers', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+  addColIfMissing('subjects', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+  addColIfMissing('question_banks', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+  addColIfMissing('questions', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+  addColIfMissing('examinations', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+  addColIfMissing('results', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+  addColIfMissing('html_imports', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+  addColIfMissing('question_images', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+  addColIfMissing('password_reset_requests', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+  addColIfMissing('deleted_record_snapshots', 'admin_id', 'INTEGER REFERENCES users(id) ON DELETE CASCADE');
+
+  // Safely add admin_id to activity_logs and upgrade immutability update trigger
+  const addedLogAdminId = addColIfMissing(
+    'activity_logs',
+    'admin_id',
+    'INTEGER REFERENCES users(id) ON DELETE SET NULL'
+  );
+  if (addedLogAdminId) {
+    sqlite.exec(`DROP TRIGGER IF EXISTS prevent_activity_logs_update;`);
+    sqlite
+      .prepare(
+        `UPDATE activity_logs
+         SET admin_id = COALESCE(
+           CASE WHEN actor_role = 'admin' THEN actor_user_id ELSE NULL END,
+           (SELECT s.admin_id FROM students s WHERE s.user_id = activity_logs.actor_user_id LIMIT 1),
+           (SELECT t.admin_id FROM teachers t WHERE t.user_id = activity_logs.actor_user_id LIMIT 1),
+           ?
+         )
+         WHERE admin_id IS NULL`
+      )
+      .run(primarySuperAdminId);
+
+    sqlite.exec(`
+      CREATE TRIGGER IF NOT EXISTS prevent_activity_logs_update
+      BEFORE UPDATE ON activity_logs
+      WHEN NOT (
+        (
+          (NEW.actor_user_id IS NULL AND OLD.actor_user_id IS NOT NULL)
+          OR (NEW.admin_id IS NULL AND OLD.admin_id IS NOT NULL)
+        )
+        AND NEW.actor_name = OLD.actor_name
+        AND NEW.actor_identifier = OLD.actor_identifier
+        AND NEW.actor_role = OLD.actor_role
+        AND NEW.action_type = OLD.action_type
+        AND NEW.action = OLD.action
+        AND NEW.module = OLD.module
+        AND NEW.details = OLD.details
+        AND NEW.created_at = OLD.created_at
+        AND COALESCE(NEW.before_data_json, '') = COALESCE(OLD.before_data_json, '')
+        AND COALESCE(NEW.after_data_json, '') = COALESCE(OLD.after_data_json, '')
+        AND NEW.ip_address = OLD.ip_address
+        AND NEW.device_info = OLD.device_info
+        AND NEW.status = OLD.status
+        AND COALESCE(NEW.restore_snapshot_id, -1) = COALESCE(OLD.restore_snapshot_id, -1)
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'Audit trail logs are strictly immutable and cannot be modified.');
+      END;
+    `);
+  }
+
+  // 3. Safely backfill admin_id for all existing records (preserving 100% of existing data)
+  sqlite.prepare(`UPDATE subjects SET admin_id = COALESCE(created_by, ?) WHERE admin_id IS NULL`).run(primarySuperAdminId);
+  sqlite.prepare(`UPDATE students SET admin_id = COALESCE(created_by, ?) WHERE admin_id IS NULL`).run(primarySuperAdminId);
+  sqlite.prepare(`UPDATE teachers SET admin_id = COALESCE(created_by, ?) WHERE admin_id IS NULL`).run(primarySuperAdminId);
+  sqlite.prepare(`UPDATE question_banks SET admin_id = COALESCE(uploaded_by, ?) WHERE admin_id IS NULL`).run(primarySuperAdminId);
+  sqlite.prepare(
+    `UPDATE questions
+     SET admin_id = COALESCE(
+       created_by,
+       (SELECT sub.admin_id FROM subjects sub WHERE sub.id = questions.subject_id),
+       ?
+     )
+     WHERE admin_id IS NULL`
+  ).run(primarySuperAdminId);
+  sqlite.prepare(
+    `UPDATE examinations
+     SET admin_id = COALESCE(
+       created_by,
+       (SELECT sub.admin_id FROM subjects sub WHERE sub.id = examinations.subject_id),
+       ?
+     )
+     WHERE admin_id IS NULL`
+  ).run(primarySuperAdminId);
+  sqlite.prepare(
+    `UPDATE results
+     SET admin_id = COALESCE(
+       (SELECT e.admin_id FROM examinations e WHERE e.id = results.examination_id),
+       (SELECT s.admin_id FROM students s WHERE s.id = results.student_id),
+       ?
+     )
+     WHERE admin_id IS NULL`
+  ).run(primarySuperAdminId);
+  sqlite.prepare(`UPDATE html_imports SET admin_id = COALESCE(imported_by, ?) WHERE admin_id IS NULL`).run(primarySuperAdminId);
+  sqlite.prepare(`UPDATE question_images SET admin_id = COALESCE(uploaded_by, ?) WHERE admin_id IS NULL`).run(primarySuperAdminId);
+  sqlite.prepare(`UPDATE deleted_record_snapshots SET admin_id = COALESCE(deleted_by_user_id, ?) WHERE admin_id IS NULL`).run(primarySuperAdminId);
+  sqlite.prepare(
+    `UPDATE password_reset_requests
+     SET admin_id = COALESCE(
+       (SELECT s.admin_id FROM students s JOIN users u ON u.id = s.user_id WHERE LOWER(u.username) = LOWER(password_reset_requests.username_or_code) OR LOWER(s.student_code) = LOWER(password_reset_requests.username_or_code) LIMIT 1),
+       (SELECT t.admin_id FROM teachers t JOIN users u ON u.id = t.user_id WHERE LOWER(u.username) = LOWER(password_reset_requests.username_or_code) OR LOWER(t.teacher_code) = LOWER(password_reset_requests.username_or_code) LIMIT 1),
+       ?
+     )
+     WHERE admin_id IS NULL`
+  ).run(primarySuperAdminId);
+
+  // 4. Rebuild subjects table once so UNIQUE(name) and UNIQUE(code) are scoped per admin_id
+  //    Allowing Admin 1 and Admin 2 to independently create subjects with the same name or code.
+  const subjectsSqlRow = sqlite
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'subjects'`)
+    .get() as { sql?: string } | undefined;
+  const subjectsSql = String(subjectsSqlRow?.sql || '');
+  const hasGlobalSubjectUnique =
+    /\bname\s+TEXT\s+NOT\s+NULL\s+UNIQUE\b/i.test(subjectsSql) ||
+    /\bcode\s+TEXT\s+NOT\s+NULL\s+UNIQUE\b/i.test(subjectsSql);
+
+  if (hasGlobalSubjectUnique) {
+    sqlite.pragma('foreign_keys = OFF');
+    try {
+      const rebuildTx = sqlite.transaction(() => {
+        sqlite.exec(`
+          CREATE TABLE subjects_mt_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            code TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            course TEXT NOT NULL DEFAULT 'All Courses',
+            icon_key TEXT NOT NULL DEFAULT 'monitor',
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'inactive', 'archived')),
+            created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(admin_id, name COLLATE NOCASE),
+            UNIQUE(admin_id, code COLLATE NOCASE)
+          );
+
+          INSERT INTO subjects_mt_new (
+            id, admin_id, name, code, description, course, icon_key, status,
+            created_by, updated_by, created_at, updated_at
+          )
+          SELECT
+            id,
+            COALESCE(admin_id, created_by, ${primarySuperAdminId}),
+            name, code, COALESCE(description, ''), COALESCE(course, 'All Courses'),
+            COALESCE(icon_key, 'monitor'), COALESCE(status, 'active'),
+            created_by, updated_by,
+            COALESCE(NULLIF(created_at, ''), datetime('now')),
+            COALESCE(NULLIF(updated_at, ''), datetime('now'))
+          FROM subjects;
+
+          DROP TABLE subjects;
+          ALTER TABLE subjects_mt_new RENAME TO subjects;
+        `);
+      });
+      rebuildTx();
+    } finally {
+      sqlite.pragma('foreign_keys = ON');
+    }
+  }
+
+  // 5. Tenant-scoped indexes for fast isolated queries
+  sqlite.exec(`
+    CREATE INDEX IF NOT EXISTS idx_subjects_admin_status ON subjects(admin_id, status, course);
+    CREATE INDEX IF NOT EXISTS idx_students_admin ON students(admin_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_teachers_admin ON teachers(admin_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_question_banks_admin ON question_banks(admin_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_questions_admin ON questions(admin_id, subject_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_examinations_admin ON examinations(admin_id, is_published, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_results_admin ON results(admin_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_html_imports_admin ON html_imports(admin_id, imported_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_question_images_admin ON question_images(admin_id);
+    CREATE INDEX IF NOT EXISTS idx_pwd_resets_admin ON password_reset_requests(admin_id, status, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_deleted_snapshots_admin ON deleted_record_snapshots(admin_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_admin ON activity_logs(admin_id, id DESC);
+  `);
+
+  // 6. Migrate legacy global branding & app_settings into primary Super Admin workspace
+  //    and initialize independent workspaces for every existing Admin account.
+  const needsWorkspaceMigration = getSetting('admin_workspace_isolation_v1') !== 'true';
+  if (needsWorkspaceMigration) {
+    const legacyApp = sqlite
+      .prepare(`SELECT * FROM application_settings WHERE id = 1`)
+      .get() as any;
+    const legacyTheme = sqlite
+      .prepare(`SELECT * FROM theme_settings WHERE id = 1`)
+      .get() as any;
+    const legacyAssets = sqlite
+      .prepare(`SELECT kind, mime_type, file_name, data, updated_at FROM branding_assets`)
+      .all() as Array<{ kind: string; mime_type: string; file_name: string; data: Buffer; updated_at: string }>;
+
+    if (legacyApp) {
+      sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO admin_application_settings (
+             admin_id, app_name, institute_name, tagline, login_page_title, footer_text,
+             sidebar_logo_size, login_logo_size, updated_at, updated_by
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          primarySuperAdminId,
+          legacyApp.app_name,
+          legacyApp.institute_name,
+          legacyApp.tagline,
+          legacyApp.login_page_title,
+          legacyApp.footer_text,
+          legacyApp.sidebar_logo_size,
+          legacyApp.login_logo_size,
+          legacyApp.updated_at,
+          legacyApp.updated_by ?? primarySuperAdminId
+        );
+    }
+
+    if (legacyTheme) {
+      sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO admin_theme_settings (
+             admin_id, preset_id, primary_color, secondary_color, background_color,
+             sidebar_color, header_color, button_color, button_hover_color,
+             card_background_color, text_color, heading_color, border_color,
+             active_menu_color, login_background_color, updated_at, updated_by
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          primarySuperAdminId,
+          legacyTheme.preset_id,
+          legacyTheme.primary_color,
+          legacyTheme.secondary_color,
+          legacyTheme.background_color,
+          legacyTheme.sidebar_color,
+          legacyTheme.header_color,
+          legacyTheme.button_color,
+          legacyTheme.button_hover_color,
+          legacyTheme.card_background_color,
+          legacyTheme.text_color,
+          legacyTheme.heading_color,
+          legacyTheme.border_color,
+          legacyTheme.active_menu_color,
+          legacyTheme.login_background_color,
+          legacyTheme.updated_at,
+          legacyTheme.updated_by ?? primarySuperAdminId
+        );
+    }
+
+    for (const asset of legacyAssets) {
+      sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO admin_branding_assets (admin_id, kind, mime_type, file_name, data, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          primarySuperAdminId,
+          asset.kind,
+          asset.mime_type,
+          asset.file_name,
+          asset.data,
+          asset.updated_at
+        );
+    }
+
+    const legacyLb = getSetting('leaderboard_enabled', 'true');
+    const legacyInst = getSetting('institute_name', 'SUPER SONIC COMPUTERS EDUCATION');
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO admin_settings (admin_id, key, value, updated_at) VALUES (?, ?, ?, datetime('now'))`
+      )
+      .run(primarySuperAdminId, 'leaderboard_enabled', legacyLb);
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO admin_settings (admin_id, key, value, updated_at) VALUES (?, ?, ?, datetime('now'))`
+      )
+      .run(primarySuperAdminId, 'institute_name', legacyInst);
+
+    // Ensure every non-Super-Admin uses isolated independent workspace scope ('own')
+    sqlite
+      .prepare(
+        `UPDATE admin_accounts
+         SET data_scope = 'own', updated_at = datetime('now')
+         WHERE is_super_admin = 0`
+      )
+      .run();
+
+    setSetting('admin_workspace_isolation_v1', 'true');
+  }
+
+  // Ensure every admin user has initialized workspace settings & branding rows
+  const allAdmins = sqlite
+    .prepare(`SELECT id, full_name FROM users WHERE role = 'admin'`)
+    .all() as Array<{ id: number; full_name: string }>;
+  for (const a of allAdmins) {
+    ensureAdminWorkspaceInitialized(a.id);
+  }
+}
+
+export function ensureAdminWorkspaceInitialized(
+  adminId: number,
+  options?: { instituteName?: string }
+): void {
+  const id = Number(adminId);
+  if (!Number.isInteger(id) || id <= 0) return;
+
+  const defaultInst =
+    options?.instituteName?.trim() || 'Super Sonic Computers Education';
+
+  runWithDbRetry(() => {
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO admin_application_settings (admin_id, app_name, institute_name, login_page_title)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(id, defaultInst, defaultInst, defaultInst);
+
+    sqlite
+      .prepare(`INSERT OR IGNORE INTO admin_theme_settings (admin_id) VALUES (?)`)
+      .run(id);
+
+    const insSet = sqlite.prepare(
+      `INSERT OR IGNORE INTO admin_settings (admin_id, key, value, updated_at)
+       VALUES (?, ?, ?, datetime('now'))`
+    );
+    insSet.run(id, 'leaderboard_enabled', 'true');
+    insSet.run(id, 'institute_name', defaultInst.toUpperCase());
+    insSet.run(id, 'default_exam_duration', '30');
+    insSet.run(id, 'default_marks_per_question', '1');
+    insSet.run(id, 'default_negative_marking', '0');
+    insSet.run(id, 'default_entry_window_minutes', '10');
+    insSet.run(id, 'allow_answer_review_default', 'true');
+  });
+}
+
+migrateMultiTenantWorkspaceIsolation();
+
+const getAdminSettingStmt = sqlite.prepare(
+  `SELECT value FROM admin_settings WHERE admin_id = ? AND key = ?`
+);
+const setAdminSettingStmt = sqlite.prepare(
+  `INSERT INTO admin_settings (admin_id, key, value, updated_at)
+   VALUES (?, ?, ?, datetime('now'))
+   ON CONFLICT(admin_id, key) DO UPDATE SET
+     value = excluded.value,
+     updated_at = excluded.updated_at`
+);
+
+export function getAdminSetting(
+  adminId: number,
+  key: string,
+  defaultValue = ''
+): string {
+  const cacheKey = `admin_setting:${adminId}:${key}`;
+  const cached = appCache.get<string>(cacheKey);
+  if (cached !== undefined) return cached;
+  const row = getAdminSettingStmt.get(adminId, key) as { value: string } | undefined;
+  const value = row ? row.value : defaultValue;
+  appCache.set(cacheKey, value, 30_000);
+  return value;
+}
+
+export function setAdminSetting(
+  adminId: number,
+  key: string,
+  value: string
+): void {
+  runWithDbRetry(() => setAdminSettingStmt.run(adminId, key, value));
+  appCache.set(`admin_setting:${adminId}:${key}`, value, 30_000);
+}

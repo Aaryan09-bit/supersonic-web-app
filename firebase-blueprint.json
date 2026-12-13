@@ -98,6 +98,119 @@
         }
       },
       "required": ["authorId", "title", "body", "audience", "createdAt"]
+    },
+    "ActivityAuditLog": {
+      "title": "ActivityAuditLog",
+      "description": "Immutable activity audit trail record synced to Firestore for Admin Portal inspection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceLogId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "actorIdentifier": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "actorRole": {
+          "type": "string",
+          "enum": ["admin", "teacher", "student", "anonymous"]
+        },
+        "actionType": {
+          "type": "string",
+          "enum": [
+            "ADDED",
+            "EDITED",
+            "UPDATED",
+            "DELETED",
+            "RESTORED",
+            "PUBLISHED",
+            "UPLOADED",
+            "SUBMITTED",
+            "LOGIN",
+            "LOGIN_FAILED",
+            "UNAUTHORIZED",
+            "RESET"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "module": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "entityType": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "entityLabel": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["success", "failed", "denied"]
+        },
+        "ipAddress": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "deviceInfo": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "occurredAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        },
+        "beforeData": {
+          "type": "object",
+          "description": "Sanitized snapshot of entity fields prior to the audited change (max 40 keys)."
+        },
+        "afterData": {
+          "type": "object",
+          "description": "Sanitized snapshot of entity fields after the audited change (max 40 keys)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "sourceLogId",
+        "actorName",
+        "actorIdentifier",
+        "actorRole",
+        "actionType",
+        "action",
+        "module",
+        "entityType",
+        "entityLabel",
+        "details",
+        "status",
+        "ipAddress",
+        "deviceInfo",
+        "occurredAt",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -112,6 +225,10 @@
     "/announcements/{announcementId}": {
       "schema": { "$ref": "#/entities/InstituteAnnouncement" },
       "description": "Institute announcements synchronized in real time."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityAuditLog" },
+      "description": "Immutable activity audit trail logs queried by Admin Portal with search, date filtering, and pagination."
     }
   }
 }

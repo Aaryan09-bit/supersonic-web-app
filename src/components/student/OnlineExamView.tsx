@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Clock,
+  ArrowLeft,
   Flag,
   ChevronLeft,
   ChevronRight,
@@ -9,14 +9,23 @@ import {
   Grid,
   X,
   Save,
+  Loader2,
+  List,
+  Square,
 } from 'lucide-react';
 import { apiRequest } from '../../lib/api';
+import { useBranding } from '../../context/BrandingContext';
 import type {
   ActiveExamSession,
   DetailedResultReport,
   OptionKey,
 } from '../../types';
-import { formatTimerClock } from '../../utils/examEngine';
+import { BrandLogo } from '../BrandLogo';
+import { SafeHtmlContent } from '../SafeHtmlContent';
+import {
+  ExamCountdownTimer,
+  ExamHeaderProgressBar,
+} from './ExamCountdownTimer';
 
 interface OnlineExamViewProps {
   session: ActiveExamSession;
@@ -33,6 +42,7 @@ export function OnlineExamView({
   onSubmitted,
   onExit,
 }: OnlineExamViewProps) {
+  const { branding } = useBranding();
   const draftKey = `ssc_exam_draft_${session.attemptId}`;
 
   // Merge server-saved answers with any newer localStorage offline draft
@@ -73,20 +83,29 @@ export function OnlineExamView({
   });
 
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [viewMode, setViewMode] = useState<'single' | 'all'>('single');
   const [remainingSeconds, setRemainingSeconds] = useState(
     session.remainingSeconds
   );
+  const [timeExpired, setTimeExpired] = useState(session.remainingSeconds <= 0);
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'offline'>('saved');
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [autoSubmittedNotice, setAutoSubmittedNotice] = useState(false);
   const [submitError, setSubmitError] = useState('');
   const [mobilePaletteOpen, setMobilePaletteOpen] = useState(false);
 
   const answersRef = useRef(answers);
   answersRef.current = answers;
   const submittedRef = useRef(false);
+  const dirtyMapRef = useRef<
+    Map<number, { questionId: number; selectedOption: OptionKey | null; isMarkedForReview: boolean }>
+  >(new Map());
+  const flushTimerRef = useRef<number | null>(null);
+  const flushingRef = useRef(false);
 
-  // Sync any local draft answers back to server on mount
+  // Sync any local draft answers to localStorage
   useEffect(() => {
     try {
       localStorage.setItem(draftKey, JSON.stringify(answers));
@@ -95,30 +114,22 @@ export function OnlineExamView({
     }
   }, [answers, draftKey]);
 
-  // Countdown timer synced to server expiresAt timestamp
-  useEffect(() => {
-    const expiresMs = new Date(session.expiresAt).getTime();
-    const interval = window.setInterval(() => {
-      const left = Math.max(0, Math.floor((expiresMs - Date.now()) / 1000));
-      setRemainingSeconds(left);
-      if (left <= 0 && !submittedRef.current) {
-        window.clearInterval(interval);
-        handleFinalSubmit(true);
-      }
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [session.expiresAt]);
-
-  async function persistAnswer(
-    questionId: number,
-    selectedOption: OptionKey | null,
-    isMarkedForReview: boolean
-  ) {
+  async function flushDirtyAnswers() {
+    if (flushingRef.current || submittedRef.current || dirtyMapRef.current.size === 0) {
+      return;
+    }
+    flushingRef.current = true;
     setSaveState('saving');
+
+    // Snapshot & clear dirty queue so any clicks while in-flight are captured for the next flush
+    const batch = Array.from(dirtyMapRef.current.values());
+    dirtyMapRef.current.clear();
+
     try {
       await apiRequest(`/api/student/exams/${session.examId}/answers`, {
         method: 'PUT',
-        body: { questionId, selectedOption, isMarkedForReview },
+        body: batch.length === 1 ? batch[0] : { answers: batch },
+        maxRetries: 3,
       });
       setSaveState('saved');
     } catch (err: any) {
@@ -126,76 +137,160 @@ export function OnlineExamView({
         handleFinalSubmit(true);
         return;
       }
+      // Restore failed items back into dirty queue unless a newer click already superseded them
+      for (const item of batch) {
+        if (!dirtyMapRef.current.has(item.questionId)) {
+          dirtyMapRef.current.set(item.questionId, item);
+        }
+      }
       setSaveState('offline');
+    } finally {
+      flushingRef.current = false;
+      if (dirtyMapRef.current.size > 0 && !submittedRef.current) {
+        scheduleFlush(saveState === 'offline' ? 2000 : 250);
+      }
     }
   }
 
-  function handleSelectOption(option: OptionKey) {
-    const q = session.questions[currentIndex];
-    const current = answers[q.questionId] || {
+  function scheduleFlush(delayMs = 300) {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+    }
+    flushTimerRef.current = window.setTimeout(() => {
+      flushTimerRef.current = null;
+      flushDirtyAnswers();
+    }, delayMs);
+  }
+
+  // Re-sync any offline dirty answers automatically when browser reconnects, and clean up timers on unmount
+  useEffect(() => {
+    const onOnline = () => {
+      if (dirtyMapRef.current.size > 0) {
+        flushDirtyAnswers();
+      }
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+      }
+    };
+  }, [session.examId]);
+
+  function persistAnswer(
+    questionId: number,
+    selectedOption: OptionKey | null,
+    isMarkedForReview: boolean
+  ) {
+    dirtyMapRef.current.set(questionId, {
+      questionId,
+      selectedOption,
+      isMarkedForReview,
+    });
+    setSaveState('saving');
+    scheduleFlush(300);
+  }
+
+  function handleSelectOptionForQuestion(questionId: number, option: OptionKey) {
+    if (timeExpired || submitting) return;
+    const current = answers[questionId] || {
       selectedOption: null,
       isMarkedForReview: false,
     };
     const next = { ...current, selectedOption: option };
-    setAnswers((prev) => ({ ...prev, [q.questionId]: next }));
-    persistAnswer(q.questionId, next.selectedOption, next.isMarkedForReview);
+    setAnswers((prev) => ({ ...prev, [questionId]: next }));
+    persistAnswer(questionId, next.selectedOption, next.isMarkedForReview);
   }
 
-  function handleClearResponse() {
-    const q = session.questions[currentIndex];
-    const current = answers[q.questionId] || {
+  function handleClearResponseForQuestion(questionId: number) {
+    if (timeExpired || submitting) return;
+    const current = answers[questionId] || {
       selectedOption: null,
       isMarkedForReview: false,
     };
     const next = { ...current, selectedOption: null };
-    setAnswers((prev) => ({ ...prev, [q.questionId]: next }));
-    persistAnswer(q.questionId, null, next.isMarkedForReview);
+    setAnswers((prev) => ({ ...prev, [questionId]: next }));
+    persistAnswer(questionId, null, next.isMarkedForReview);
   }
 
-  function handleToggleReview() {
-    const q = session.questions[currentIndex];
-    const current = answers[q.questionId] || {
+  function handleToggleReviewForQuestion(questionId: number) {
+    if (timeExpired || submitting) return;
+    const current = answers[questionId] || {
       selectedOption: null,
       isMarkedForReview: false,
     };
     const next = { ...current, isMarkedForReview: !current.isMarkedForReview };
-    setAnswers((prev) => ({ ...prev, [q.questionId]: next }));
-    persistAnswer(q.questionId, next.selectedOption, next.isMarkedForReview);
+    setAnswers((prev) => ({ ...prev, [questionId]: next }));
+    persistAnswer(questionId, next.selectedOption, next.isMarkedForReview);
   }
 
-  async function handleFinalSubmit(isAuto = false) {
-    if (submittedRef.current) return;
-    submittedRef.current = true;
-    setSubmitting(true);
-    setSubmitError('');
-    try {
-      const batch = session.questions.map((q) => {
-        const entry = answersRef.current[q.questionId];
-        return {
-          questionId: q.questionId,
-          selectedOption: entry?.selectedOption ?? null,
-          isMarkedForReview: Boolean(entry?.isMarkedForReview),
-        };
-      });
-      const res = await apiRequest<{ report: DetailedResultReport }>(
-        `/api/student/exams/${session.examId}/submit`,
-        {
-          method: 'POST',
-          body: { answers: batch, autoSubmitted: isAuto },
-        }
-      );
-      try {
-        localStorage.removeItem(draftKey);
-      } catch {
-        // ignore
-      }
-      onSubmitted(res.report);
-    } catch (err: any) {
-      submittedRef.current = false;
-      setSubmitting(false);
-      setSubmitError(err?.message || 'Submission failed. Please retry.');
-    }
+  function handleSelectOption(option: OptionKey) {
+    handleSelectOptionForQuestion(session.questions[currentIndex].questionId, option);
   }
+
+  function handleClearResponse() {
+    handleClearResponseForQuestion(session.questions[currentIndex].questionId);
+  }
+
+  function handleToggleReview() {
+    handleToggleReviewForQuestion(session.questions[currentIndex].questionId);
+  }
+
+  const handleFinalSubmit = useCallback(
+    async (isAuto = false) => {
+      if (submittedRef.current) return;
+      submittedRef.current = true;
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      if (isAuto) {
+        setTimeExpired(true);
+        setAutoSubmittedNotice(true);
+        setConfirmOpen(false);
+      }
+      setSubmitting(true);
+      setSubmitError('');
+      try {
+        const batch = session.questions.map((q) => {
+          const entry = answersRef.current[q.questionId];
+          return {
+            questionId: q.questionId,
+            selectedOption: entry?.selectedOption ?? null,
+            isMarkedForReview: Boolean(entry?.isMarkedForReview),
+          };
+        });
+        const res = await apiRequest<{ report: DetailedResultReport }>(
+          `/api/student/exams/${session.examId}/submit`,
+          {
+            method: 'POST',
+            body: { answers: batch, autoSubmitted: isAuto },
+            maxRetries: 3,
+          }
+        );
+        try {
+          localStorage.removeItem(draftKey);
+        } catch {
+          // ignore
+        }
+        onSubmitted(res.report);
+      } catch (err: any) {
+        submittedRef.current = false;
+        setSubmitting(false);
+        setSubmitError(err?.message || 'Submission failed. Please retry.');
+      }
+    },
+    [draftKey, onSubmitted, session.examId, session.questions]
+  );
+
+  const handleTimerExpire = useCallback(() => {
+    handleFinalSubmit(true);
+  }, [handleFinalSubmit]);
+
+  const handleTimerTick = useCallback((secs: number) => {
+    setRemainingSeconds(secs);
+  }, []);
 
   const currentQuestion = session.questions[currentIndex];
   const currentAnswer = answers[currentQuestion.questionId] || {
@@ -210,7 +305,6 @@ export function OnlineExamView({
     (q) => Boolean(answers[q.questionId]?.isMarkedForReview)
   ).length;
   const unansweredCount = session.questions.length - answeredCount;
-  const timerWarning = remainingSeconds <= 300;
 
   const paletteGrid = (
     <div className="space-y-4">
@@ -301,193 +395,403 @@ export function OnlineExamView({
 
   return (
     <div className="min-h-screen bg-[#F3F8FF] dark:bg-slate-950 text-[#172B4D] dark:text-slate-100 flex flex-col">
-      {/* Exam Top Bar */}
-      <header className="sticky top-0 z-30 bg-white dark:bg-slate-900 border-b border-[#DCE8F8] dark:border-slate-800 px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <div className="text-[11px] font-semibold text-[#2196F3] truncate">
-            SUPER SONIC COMPUTERS EDUCATION · {studentName} ({studentCode})
+      {/* Exam Top Bar with Visual Countdown & Edge Progress */}
+      <header className="sticky top-0 z-30 bg-[var(--app-header-bg)] dark:bg-slate-900 border-b border-[var(--app-header-border)] dark:border-slate-800 text-[var(--app-header-text)] dark:text-slate-100">
+        <div className="px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => setExitConfirmOpen(true)}
+              aria-label="Go back to Student Portal"
+              title="Back to Student Portal"
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-2.5 sm:px-3 py-1.5 rounded-lg border border-[var(--app-border)] dark:border-slate-700 bg-[var(--app-card-bg)] dark:bg-slate-800 hover:bg-[var(--app-active-menu-bg)] dark:hover:bg-slate-700 text-[var(--app-heading)] dark:text-white text-xs sm:text-sm font-semibold transition-colors shrink-0 whitespace-nowrap disabled:opacity-50"
+            >
+              <ArrowLeft className="w-4 h-4 text-[var(--app-primary-text)] shrink-0" aria-hidden="true" />
+              <span>Back</span>
+            </button>
+            <div className="hidden sm:flex items-center shrink-0">
+              <BrandLogo variant="compact" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold text-[var(--app-primary-text)] truncate">
+                {branding.application.instituteName} · {studentName} ({studentCode})
+              </div>
+              <h1 className="text-sm sm:text-base font-bold text-[var(--app-header-text)] dark:text-white truncate">
+                {session.title}
+              </h1>
+            </div>
           </div>
-          <h1 className="text-sm sm:text-base font-bold text-[#172B4D] dark:text-white truncate">
-            {session.title}
-          </h1>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="hidden md:flex items-center gap-1.5 text-xs text-slate-500">
+              <Save className="w-3.5 h-3.5 text-[#2196F3]" />
+              <span>
+                {saveState === 'saving'
+                  ? 'Saving...'
+                  : saveState === 'offline'
+                  ? 'Saved locally (offline)'
+                  : 'Auto-saved'}
+              </span>
+            </div>
+
+            <ExamCountdownTimer
+              expiresAt={session.expiresAt}
+              durationMinutes={session.durationMinutes}
+              initialRemainingSeconds={session.remainingSeconds}
+              variant="header"
+              isSubmitting={submitting}
+              isCompleted={submittedRef.current && !submitError}
+              onExpire={handleTimerExpire}
+              onTick={handleTimerTick}
+            />
+
+            <button
+              type="button"
+              onClick={() => setMobilePaletteOpen(true)}
+              aria-label="Open question navigator"
+              className="lg:hidden p-2 rounded-lg border border-[#CBDDF5] dark:border-slate-700"
+            >
+              <Grid className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => setConfirmOpen(true)}
+              className="hidden sm:inline-flex px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg whitespace-nowrap"
+            >
+              Submit Exam
+            </button>
+          </div>
         </div>
-
-        <div className="flex items-center gap-3 shrink-0">
-          <div className="hidden sm:flex items-center gap-1.5 text-xs text-slate-500">
-            <Save className="w-3.5 h-3.5 text-[#2196F3]" />
-            <span>
-              {saveState === 'saving'
-                ? 'Saving...'
-                : saveState === 'offline'
-                ? 'Saved locally (offline)'
-                : 'Auto-saved'}
-            </span>
-          </div>
-
-          <div
-            aria-label="Time remaining"
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-mono-tabular text-sm font-bold border ${
-              timerWarning
-                ? 'bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-800 text-red-700 dark:text-red-300'
-                : 'bg-[#F3F8FF] dark:bg-slate-800 border-[#CBDDF5] dark:border-slate-700 text-[#172B4D] dark:text-white'
-            }`}
-          >
-            <Clock className="w-4 h-4" />
-            {formatTimerClock(remainingSeconds)}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setMobilePaletteOpen(true)}
-            aria-label="Open question navigator"
-            className="lg:hidden p-2 rounded-lg border border-[#CBDDF5] dark:border-slate-700"
-          >
-            <Grid className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setConfirmOpen(true)}
-            className="hidden sm:inline-flex px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg whitespace-nowrap"
-          >
-            Submit Exam
-          </button>
-        </div>
+        <ExamHeaderProgressBar
+          remainingSeconds={remainingSeconds}
+          durationMinutes={session.durationMinutes}
+        />
       </header>
+
+      {/* Auto-Submit Notice Banner on Expiry */}
+      {autoSubmittedNotice && (
+        <div
+          role="alert"
+          className="bg-red-50 dark:bg-red-950/50 border-b border-red-200 dark:border-red-900 px-4 sm:px-6 py-3"
+        >
+          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm text-red-800 dark:text-red-200">
+            <div className="flex items-center gap-2 font-semibold">
+              {submitting ? (
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                {submitError
+                  ? `Time expired, but submission encountered an error: ${submitError}`
+                  : 'Time expired — automatically submitting your examination and evaluating your answers...'}
+              </span>
+            </div>
+            {submitError && !submitting && (
+              <button
+                type="button"
+                onClick={() => handleFinalSubmit(true)}
+                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg whitespace-nowrap"
+              >
+                Retry Submission
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Main Split Workspace */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Question Card */}
-        <section className="lg:col-span-8 bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-6 sm:p-8 space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6F0FC] dark:border-slate-800 pb-4">
-            <div className="text-xs font-semibold text-slate-500">
-              <span className="text-[#2196F3] font-mono-tabular text-sm font-bold">
-                Question {currentIndex + 1} of {session.questions.length}
-              </span>{' '}
-              · {currentQuestion.subjectName} · {currentQuestion.topic}
+        {/* Question Workspace (Single Question or All Questions View) */}
+        <section className="lg:col-span-8 space-y-4">
+          {/* View Switcher Bar */}
+          <div className="bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              {session.subjectName} · {session.questions.length} Questions · {session.totalMarks} Marks
             </div>
-            <div className="text-xs font-mono-tabular text-slate-500">
-              +{session.marksPerQuestion} mark{' '}
-              {session.negativeMarking > 0 ? `/ -${session.negativeMarking} wrong` : ''}
-            </div>
-          </div>
-
-          <h2 className="text-base sm:text-lg font-bold text-[#172B4D] dark:text-white leading-relaxed">
-            {currentQuestion.questionText}
-          </h2>
-
-          {/* Four MCQ Options */}
-          <div role="radiogroup" aria-label="Answer options" className="space-y-3">
-            {currentQuestion.options.map((opt) => {
-              const selected = currentAnswer.selectedOption === opt.optionKey;
-              return (
-                <button
-                  key={opt.optionKey}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  onClick={() => handleSelectOption(opt.optionKey)}
-                  className={`w-full text-left p-4 rounded-xl border transition-all flex items-start gap-3.5 ${
-                    selected
-                      ? 'border-[#2196F3] bg-[#EBF5FF] dark:bg-[#2196F3]/20 text-[#172B4D] dark:text-white ring-1 ring-[#2196F3]'
-                      : 'border-[#DCE8F8] dark:border-slate-700 bg-white dark:bg-slate-800/40 hover:border-[#64B5F6] text-[#172B4D] dark:text-slate-200'
-                  }`}
-                >
-                  <span
-                    className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-mono-tabular font-bold shrink-0 ${
-                      selected
-                        ? 'bg-[#2196F3] text-white'
-                        : 'bg-[#F3F8FF] dark:bg-slate-800 text-[#172B4D] dark:text-slate-300'
-                    }`}
-                  >
-                    {opt.optionKey}
-                  </span>
-                  <span className="text-sm leading-relaxed pt-0.5">{opt.optionText}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Question Footer Controls */}
-          <div className="pt-4 border-t border-[#E6F0FC] dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-[#CBDDF5] dark:border-slate-700 overflow-hidden text-xs">
               <button
                 type="button"
-                onClick={handleToggleReview}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors ${
-                  currentAnswer.isMarkedForReview
-                    ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-400 text-amber-800 dark:text-amber-200'
-                    : 'bg-white dark:bg-slate-800 border-[#CBDDF5] dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-[#F3F8FF]'
+                onClick={() => setViewMode('single')}
+                data-testid="exam-view-single"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold whitespace-nowrap transition-colors ${
+                  viewMode === 'single'
+                    ? 'bg-[#2196F3] text-white'
+                    : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-[#F3F8FF] dark:hover:bg-slate-800'
                 }`}
               >
-                <Flag className="w-3.5 h-3.5" />
-                {currentAnswer.isMarkedForReview
-                  ? 'Marked for Review'
-                  : 'Mark for Review'}
+                <Square className="w-3.5 h-3.5" />
+                One Question
               </button>
-
-              {currentAnswer.selectedOption && (
-                <button
-                  type="button"
-                  onClick={handleClearResponse}
-                  className="px-3.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
-                >
-                  Clear Response
-                </button>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={currentIndex === 0}
-                onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
-                className="inline-flex items-center gap-1 px-4 py-2 text-sm font-semibold text-[#172B4D] dark:text-slate-200 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] disabled:opacity-40 rounded-lg"
+                onClick={() => setViewMode('all')}
+                data-testid="exam-view-all"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold whitespace-nowrap transition-colors ${
+                  viewMode === 'all'
+                    ? 'bg-[#2196F3] text-white'
+                    : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-[#F3F8FF] dark:hover:bg-slate-800'
+                }`}
               >
-                <ChevronLeft className="w-4 h-4" />
-                Previous
+                <List className="w-3.5 h-3.5" />
+                All Questions
               </button>
-              {currentIndex < session.questions.length - 1 ? (
+            </div>
+          </div>
+
+          {viewMode === 'single' ? (
+            <div className="bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-6 sm:p-8 space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6F0FC] dark:border-slate-800 pb-4">
+                <div className="text-xs font-semibold text-slate-500">
+                  <span className="text-[#2196F3] font-mono-tabular text-sm font-bold">
+                    Question {currentIndex + 1} of {session.questions.length}
+                  </span>{' '}
+                  {currentQuestion.sectionName ? `· ${currentQuestion.sectionName} ` : ''}
+                  · {currentQuestion.subjectName} · {currentQuestion.topic}
+                </div>
+                <div className="text-xs font-mono-tabular text-slate-500">
+                  +{currentQuestion.marks || session.marksPerQuestion} mark{' '}
+                  {session.negativeMarking > 0 ? `/ -${session.negativeMarking} wrong` : ''}
+                </div>
+              </div>
+
+              <div className="text-base sm:text-lg font-bold text-[#172B4D] dark:text-white leading-relaxed">
+                <SafeHtmlContent
+                  html={currentQuestion.questionHtml}
+                  fallbackText={currentQuestion.questionText}
+                  imageUrl={currentQuestion.imageUrl}
+                />
+              </div>
+
+              {/* Four MCQ Options */}
+              <div role="radiogroup" aria-label="Answer options" className="space-y-3">
+                {currentQuestion.options.map((opt) => {
+                  const selected = currentAnswer.selectedOption === opt.optionKey;
+                  return (
+                    <button
+                      key={opt.optionKey}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => handleSelectOption(opt.optionKey)}
+                      className={`w-full text-left p-4 rounded-xl border transition-all flex items-start gap-3.5 ${
+                        selected
+                          ? 'border-[#2196F3] bg-[#EBF5FF] dark:bg-[#2196F3]/20 text-[#172B4D] dark:text-white ring-1 ring-[#2196F3]'
+                          : 'border-[#DCE8F8] dark:border-slate-700 bg-white dark:bg-slate-800/40 hover:border-[#64B5F6] text-[#172B4D] dark:text-slate-200'
+                      }`}
+                    >
+                      <span
+                        className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-mono-tabular font-bold shrink-0 ${
+                          selected
+                            ? 'bg-[#2196F3] text-white'
+                            : 'bg-[#F3F8FF] dark:bg-slate-800 text-[#172B4D] dark:text-slate-300'
+                        }`}
+                      >
+                        {opt.optionKey}
+                      </span>
+                      <span className="text-sm leading-relaxed pt-0.5">{opt.optionText}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Question Footer Controls */}
+              <div className="pt-4 border-t border-[#E6F0FC] dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleReview}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors ${
+                      currentAnswer.isMarkedForReview
+                        ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-400 text-amber-800 dark:text-amber-200'
+                        : 'bg-white dark:bg-slate-800 border-[#CBDDF5] dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-[#F3F8FF]'
+                    }`}
+                  >
+                    <Flag className="w-3.5 h-3.5" />
+                    {currentAnswer.isMarkedForReview
+                      ? 'Marked for Review'
+                      : 'Mark for Review'}
+                  </button>
+
+                  {currentAnswer.selectedOption && (
+                    <button
+                      type="button"
+                      onClick={handleClearResponse}
+                      className="px-3.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+                    >
+                      Clear Response
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={currentIndex === 0}
+                    onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
+                    className="inline-flex items-center gap-1 px-4 py-2 text-sm font-semibold text-[#172B4D] dark:text-slate-200 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] disabled:opacity-40 rounded-lg"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                    Previous
+                  </button>
+                  {currentIndex < session.questions.length - 1 ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCurrentIndex((i) =>
+                          Math.min(session.questions.length - 1, i + 1)
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-5 py-2 text-sm font-semibold text-white bg-[#2196F3] hover:bg-[#1976D2] rounded-lg"
+                    >
+                      Next
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-5 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      Finish & Submit
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex justify-between items-center text-[11px] text-slate-400">
+                <span>Progress auto-saves continuously. Refreshing will resume your attempt.</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    setCurrentIndex((i) =>
-                      Math.min(session.questions.length - 1, i + 1)
-                    )
-                  }
-                  className="inline-flex items-center gap-1 px-5 py-2 text-sm font-semibold text-white bg-[#2196F3] hover:bg-[#1976D2] rounded-lg"
+                  onClick={() => setExitConfirmOpen(true)}
+                  className="text-slate-500 hover:text-[#2196F3] underline"
                 >
-                  Next
-                  <ChevronRight className="w-4 h-4" />
+                  Pause & Return to Portal (timer continues)
                 </button>
-              ) : (
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {session.questions.map((q, idx) => {
+                const qAns = answers[q.questionId] || {
+                  selectedOption: null,
+                  isMarkedForReview: false,
+                };
+                return (
+                  <div
+                    key={q.questionId}
+                    id={`exam-q-${idx + 1}`}
+                    className="bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6F0FC] dark:border-slate-800 pb-3">
+                      <div className="text-xs font-semibold text-slate-500">
+                        <span className="text-[#2196F3] font-mono-tabular text-sm font-bold">
+                          Question {idx + 1}
+                        </span>{' '}
+                        {q.sectionName ? `· ${q.sectionName} ` : ''}· {q.topic}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleReviewForQuestion(q.questionId)}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg border ${
+                            qAns.isMarkedForReview
+                              ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-400 text-amber-800 dark:text-amber-200'
+                              : 'bg-white dark:bg-slate-800 border-[#CBDDF5] dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          <Flag className="w-3 h-3" />
+                          {qAns.isMarkedForReview ? 'Marked' : 'Review'}
+                        </button>
+                        {qAns.selectedOption && (
+                          <button
+                            type="button"
+                            onClick={() => handleClearResponseForQuestion(q.questionId)}
+                            className="text-[11px] font-medium text-slate-500 hover:text-red-600 px-2 py-1"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="text-sm sm:text-base font-bold text-[#172B4D] dark:text-white leading-relaxed">
+                      <SafeHtmlContent
+                        html={q.questionHtml}
+                        fallbackText={q.questionText}
+                        imageUrl={q.imageUrl}
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {q.options.map((opt) => {
+                        const selected = qAns.selectedOption === opt.optionKey;
+                        return (
+                          <button
+                            key={opt.optionKey}
+                            type="button"
+                            onClick={() => {
+                              setCurrentIndex(idx);
+                              handleSelectOptionForQuestion(q.questionId, opt.optionKey);
+                            }}
+                            className={`w-full text-left p-3 rounded-xl border transition-all flex items-start gap-2.5 ${
+                              selected
+                                ? 'border-[#2196F3] bg-[#EBF5FF] dark:bg-[#2196F3]/20 text-[#172B4D] dark:text-white ring-1 ring-[#2196F3]'
+                                : 'border-[#DCE8F8] dark:border-slate-700 bg-white dark:bg-slate-800/40 hover:border-[#64B5F6] text-[#172B4D] dark:text-slate-200'
+                            }`}
+                          >
+                            <span
+                              className={`w-6 h-6 rounded-md flex items-center justify-center text-xs font-mono-tabular font-bold shrink-0 ${
+                                selected
+                                  ? 'bg-[#2196F3] text-white'
+                                  : 'bg-[#F3F8FF] dark:bg-slate-800 text-[#172B4D] dark:text-slate-300'
+                              }`}
+                            >
+                              {opt.optionKey}
+                            </span>
+                            <span className="text-xs sm:text-sm leading-relaxed pt-0.5">
+                              {opt.optionText}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+
+              <div className="flex justify-end pt-2">
                 <button
                   type="button"
                   onClick={() => setConfirmOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-5 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
+                  className="inline-flex items-center gap-1.5 px-6 py-2.5 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  Finish & Submit
+                  Finish & Submit Examination
                 </button>
-              )}
+              </div>
             </div>
-          </div>
-
-          <div className="flex justify-between items-center text-[11px] text-slate-400">
-            <span>Progress auto-saves continuously. Refreshing will resume your attempt.</span>
-            <button
-              type="button"
-              onClick={onExit}
-              className="text-slate-500 hover:text-[#2196F3] underline"
-            >
-              Pause & Return to Portal (timer continues)
-            </button>
-          </div>
+          )}
         </section>
 
-        {/* Desktop Question Navigator Sidebar */}
-        <aside className="hidden lg:block lg:col-span-4 bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-5 sticky top-20">
-          {paletteGrid}
+        {/* Desktop Countdown Gauge & Question Navigator Sidebar */}
+        <aside className="hidden lg:block lg:col-span-4 space-y-4 sticky top-20">
+          <ExamCountdownTimer
+            expiresAt={session.expiresAt}
+            durationMinutes={session.durationMinutes}
+            initialRemainingSeconds={session.remainingSeconds}
+            variant="panel"
+            isSubmitting={submitting}
+            isCompleted={submittedRef.current && !submitError}
+            onExpire={handleTimerExpire}
+          />
+          <div className="bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-5">
+            {paletteGrid}
+          </div>
         </aside>
       </main>
 
@@ -569,6 +873,51 @@ export function OnlineExamView({
                 className="px-5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg"
               >
                 {submitting ? 'Evaluating...' : 'Yes, Submit Final Answers'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Leave Active Exam Confirmation Modal */}
+      {exitConfirmOpen && (
+        <div className="fixed inset-0 z-50 bg-[#172B4D]/55 flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="leave-exam-title"
+            className="w-full max-w-md bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-6 space-y-4"
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" aria-hidden="true" />
+              <div>
+                <h3
+                  id="leave-exam-title"
+                  className="text-base font-bold text-[#172B4D] dark:text-white"
+                >
+                  Return to Student Portal?
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                  Your selected answers are saved automatically, and you can resume anytime before the countdown ends. Note that the examination timer continues running while you are away.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E6F0FC] dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setExitConfirmOpen(false)}
+                className="px-4 py-2 text-xs font-semibold text-[#172B4D] dark:text-slate-200 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] rounded-lg"
+              >
+                Stay in Exam
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExitConfirmOpen(false);
+                  onExit();
+                }}
+                className="px-4 py-2 text-xs font-semibold text-white bg-[#2196F3] hover:bg-[#1976D2] rounded-lg"
+              >
+                Return to Portal
               </button>
             </div>
           </div>

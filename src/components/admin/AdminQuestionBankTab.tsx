@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeft,
   Upload,
   FileText,
   Plus,
@@ -21,8 +22,26 @@ import type {
   QuestionRecord,
   Subject,
 } from '../../types';
+import type { AdminTabNavigationProps } from './AdminPortal';
 
-export function AdminQuestionBankTab() {
+interface AdminQuestionBankTabProps extends AdminTabNavigationProps {
+  initialSubjectId?: number | null;
+}
+
+export function AdminQuestionBankTab({
+  onSubViewChange,
+  onDirtyChange,
+  guardAction,
+  initialSubjectId,
+  can,
+  preferences,
+}: AdminQuestionBankTabProps = {}) {
+  const canAdd = can ? can('question_papers', 'add') : true;
+  const canEdit = can ? can('question_papers', 'edit') : true;
+  const canDelete = can ? can('question_papers', 'delete') : true;
+  const canAddSubject = can ? can('subjects', 'add') : true;
+  const isReadOnly = !canAdd && !canEdit && !canDelete;
+  const showCreator = Boolean(preferences?.showCreatorColumn);
   const [subView, setSubView] = useState<'bank' | 'upload'>('bank');
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [banks, setBanks] = useState<QuestionBankRecord[]>([]);
@@ -32,7 +51,9 @@ export function AdminQuestionBankTab() {
 
   // Filters
   const [search, setSearch] = useState('');
-  const [subjectFilter, setSubjectFilter] = useState('');
+  const [subjectFilter, setSubjectFilter] = useState(
+    initialSubjectId ? String(initialSubjectId) : ''
+  );
   const [bankFilter, setBankFilter] = useState('');
   const [difficultyFilter, setDifficultyFilter] = useState('');
 
@@ -68,6 +89,76 @@ export function AdminQuestionBankTab() {
   const [newSubOpen, setNewSubOpen] = useState(false);
   const [newSubName, setNewSubName] = useState('');
   const [newSubCode, setNewSubCode] = useState('');
+  const [qFormDirty, setQFormDirty] = useState(false);
+
+  const isUploadDirty =
+    subView === 'upload' &&
+    (drafts.length > 0 || rawPasteText.trim().length > 0 || selectedFiles.length > 0);
+  const isNewSubDirty =
+    newSubOpen && Boolean(newSubName.trim() || newSubCode.trim());
+  const isDirty = (qModalOpen && qFormDirty) || isNewSubDirty || isUploadDirty;
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (qModalOpen) {
+      onSubViewChange?.({
+        trail: [editingQ ? 'Edit Question' : 'Add Question'],
+        onClose: () => {
+          setQModalOpen(false);
+          setQFormDirty(false);
+        },
+      });
+    } else if (newSubOpen) {
+      onSubViewChange?.({
+        trail: ['Add Subject'],
+        onClose: () => {
+          setNewSubOpen(false);
+          setNewSubName('');
+          setNewSubCode('');
+        },
+      });
+    } else if (subView === 'upload') {
+      onSubViewChange?.({
+        trail: [drafts.length > 0 ? 'Review Extracted Questions' : 'Upload PDF & OCR Extractor'],
+        onClose: () => {
+          setSubView('bank');
+          setDrafts([]);
+          setRawPasteText('');
+          setSelectedFiles([]);
+        },
+      });
+    } else {
+      onSubViewChange?.(null);
+    }
+    return () => {
+      onSubViewChange?.(null);
+    };
+  }, [qModalOpen, editingQ, newSubOpen, subView, drafts.length, onSubViewChange]);
+
+  function requestCloseQModal() {
+    const closeFn = () => {
+      setQModalOpen(false);
+      setQFormDirty(false);
+    };
+    if (guardAction) guardAction(closeFn, qFormDirty);
+    else closeFn();
+  }
+
+  function requestCloseNewSub() {
+    const closeFn = () => {
+      setNewSubOpen(false);
+      setNewSubName('');
+      setNewSubCode('');
+    };
+    if (guardAction) guardAction(closeFn, isNewSubDirty);
+    else closeFn();
+  }
 
   async function loadAll() {
     setLoading(true);
@@ -79,8 +170,14 @@ export function AdminQuestionBankTab() {
       if (search.trim()) qs.set('search', search.trim());
 
       const [subRes, bankRes, qRes] = await Promise.all([
-        apiRequest<{ subjects: Subject[] }>('/api/admin/subjects'),
-        apiRequest<{ banks: QuestionBankRecord[] }>('/api/admin/question-banks'),
+        !can || can('subjects', 'view')
+          ? apiRequest<{ subjects: Subject[] }>('/api/admin/subjects').catch(() => ({
+              subjects: [],
+            }))
+          : Promise.resolve({ subjects: [] }),
+        apiRequest<{ banks: QuestionBankRecord[] }>('/api/admin/question-banks').catch(() => ({
+          banks: [],
+        })),
         apiRequest<{ questions: QuestionRecord[] }>(
           `/api/admin/questions?${qs.toString()}`
         ),
@@ -88,7 +185,12 @@ export function AdminQuestionBankTab() {
       setSubjects(subRes.subjects);
       setBanks(bankRes.banks);
       setQuestions(qRes.questions);
-      if (subRes.subjects.length > 0 && !defaultSubject) {
+      if (initialSubjectId) {
+        const matched = subRes.subjects.find((s) => s.id === initialSubjectId);
+        if (matched) {
+          setDefaultSubject(matched.name);
+        }
+      } else if (subRes.subjects.length > 0 && !defaultSubject) {
         setDefaultSubject(subRes.subjects[0].name);
       }
     } catch (err: any) {
@@ -97,6 +199,12 @@ export function AdminQuestionBankTab() {
       setLoading(false);
     }
   }
+
+  useEffect(() => {
+    if (initialSubjectId) {
+      setSubjectFilter(String(initialSubjectId));
+    }
+  }, [initialSubjectId]);
 
   useEffect(() => {
     loadAll();
@@ -224,6 +332,7 @@ export function AdminQuestionBankTab() {
     setQCorrect('A');
     setQExplanation('');
     setQPublished(true);
+    setQFormDirty(false);
     setQModalOpen(true);
   }
 
@@ -245,6 +354,7 @@ export function AdminQuestionBankTab() {
     setQCorrect(q.correctOption || '');
     setQExplanation(q.explanation || '');
     setQPublished(q.isPublished);
+    setQFormDirty(false);
     setQModalOpen(true);
   }
 
@@ -275,6 +385,7 @@ export function AdminQuestionBankTab() {
         });
         setFeedback('New question added to central Question Bank.');
       }
+      setQFormDirty(false);
       setQModalOpen(false);
       loadAll();
     } catch (err: any) {
@@ -326,35 +437,45 @@ export function AdminQuestionBankTab() {
           >
             Central Question Bank ({questions.length})
           </button>
-          <button
-            type="button"
-            onClick={() => setSubView('upload')}
-            className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-md transition-colors whitespace-nowrap ${
-              subView === 'upload'
-                ? 'bg-white dark:bg-slate-900 text-[#2196F3] shadow-xs'
-                : 'text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            Upload PDF & OCR Extractor
-          </button>
+          {canAdd && (
+            <button
+              type="button"
+              onClick={() => setSubView('upload')}
+              className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-md transition-colors whitespace-nowrap ${
+                subView === 'upload'
+                  ? 'bg-white dark:bg-slate-900 text-[#2196F3] shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Upload PDF & OCR Extractor
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setNewSubOpen(true)}
-            className="px-3.5 py-2 text-xs font-semibold text-[#172B4D] dark:text-slate-200 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] rounded-lg whitespace-nowrap"
-          >
-            + Add Subject
-          </button>
-          <button
-            type="button"
-            onClick={openAddQuestionModal}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#2196F3] hover:bg-[#1976D2] rounded-lg whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            Add Question
-          </button>
+          {canAddSubject && (
+            <button
+              type="button"
+              onClick={() => setNewSubOpen(true)}
+              className="px-3.5 py-2 text-xs font-semibold text-[#172B4D] dark:text-slate-200 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] rounded-lg whitespace-nowrap"
+            >
+              + Add Subject
+            </button>
+          )}
+          {canAdd ? (
+            <button
+              type="button"
+              onClick={openAddQuestionModal}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#2196F3] hover:bg-[#1976D2] rounded-lg whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              Add Question
+            </button>
+          ) : isReadOnly ? (
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 px-3 py-1.5 rounded-lg border border-[#DCE8F8] dark:border-slate-700 bg-[#F8FBFF] dark:bg-slate-800/70">
+              View-Only Access
+            </span>
+          ) : null}
         </div>
       </div>
 
@@ -770,13 +891,15 @@ export function AdminQuestionBankTab() {
                 <p className="text-sm text-slate-500">
                   No questions match your current filters.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setSubView('upload')}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-[#2196F3] rounded-lg"
-                >
-                  Upload PDF Question Paper
-                </button>
+                {canAdd && (
+                  <button
+                    type="button"
+                    onClick={() => setSubView('upload')}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-[#2196F3] rounded-lg"
+                  >
+                    Upload PDF Question Paper
+                  </button>
+                )}
               </div>
             ) : (
               questions.map((q, idx) => (
@@ -791,6 +914,7 @@ export function AdminQuestionBankTab() {
                       </span>{' '}
                       · {q.subjectName} · {q.chapter} · {q.topic} · {q.difficulty}
                       {q.bankTitle ? ` · Source: ${q.bankTitle}` : ''}
+                      {showCreator && q.createdByName ? ` · By ${q.createdByName}` : ''}
                     </div>
                     <div className="flex items-center gap-2">
                       <span
@@ -802,22 +926,26 @@ export function AdminQuestionBankTab() {
                       >
                         {q.isPublished ? 'Published' : 'Draft'}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => openEditQuestionModal(q)}
-                        aria-label={`Edit question ${q.id}`}
-                        className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                      >
-                        <Edit3 className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteQuestion(q.id)}
-                        aria-label={`Delete question ${q.id}`}
-                        className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          onClick={() => openEditQuestionModal(q)}
+                          aria-label={`Edit question ${q.id}`}
+                          className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                      )}
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteQuestion(q.id)}
+                          aria-label={`Delete question ${q.id}`}
+                          className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -874,19 +1002,40 @@ export function AdminQuestionBankTab() {
             aria-modal="true"
             className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-6 my-6"
           >
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-bold">
-                {editingQ ? 'Edit Question' : 'Add Question Manually'}
-              </h3>
+            <div className="flex items-center justify-between gap-3 mb-4 pb-3 border-b border-[#E6F0FC] dark:border-slate-800">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={requestCloseQModal}
+                  aria-label="Go back to question bank"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-[#F8FBFF] dark:bg-slate-800 hover:bg-[#EBF5FF] dark:hover:bg-slate-700 text-xs font-semibold text-[#172B4D] dark:text-white shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-[#2196F3]" aria-hidden="true" />
+                  Back
+                </button>
+                <div className="min-w-0">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    Dashboard → PDF Question Bank → {editingQ ? 'Edit Question' : 'Add Question'}
+                  </div>
+                  <h3 className="text-base sm:text-lg font-bold truncate">
+                    {editingQ ? 'Edit Question' : 'Add Question Manually'}
+                  </h3>
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => setQModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                onClick={requestCloseQModal}
+                aria-label="Close question modal"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleSaveSingleQuestion} className="space-y-4">
+            <form
+              onSubmit={handleSaveSingleQuestion}
+              onChange={() => setQFormDirty(true)}
+              className="space-y-4"
+            >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold mb-1">Subject *</label>
@@ -1027,8 +1176,8 @@ export function AdminQuestionBankTab() {
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={() => setQModalOpen(false)}
-                    className="px-4 py-2 text-sm text-slate-600 rounded-lg"
+                    onClick={requestCloseQModal}
+                    className="px-4 py-2 text-sm text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
                   >
                     Cancel
                   </button>
@@ -1048,8 +1197,33 @@ export function AdminQuestionBankTab() {
       {/* Add Subject Modal */}
       {newSubOpen && (
         <div className="fixed inset-0 z-50 bg-[#172B4D]/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-6">
-            <h3 className="text-base font-bold mb-4">Add New Subject</h3>
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-sm bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-6"
+          >
+            <div className="flex items-center justify-between gap-2 mb-4 pb-3 border-b border-[#E6F0FC] dark:border-slate-800">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={requestCloseNewSub}
+                  aria-label="Go back to question bank"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-[#F8FBFF] dark:bg-slate-800 hover:bg-[#EBF5FF] dark:hover:bg-slate-700 text-xs font-semibold text-[#172B4D] dark:text-white shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-[#2196F3]" aria-hidden="true" />
+                  Back
+                </button>
+                <h3 className="text-base font-bold truncate">Add New Subject</h3>
+              </div>
+              <button
+                type="button"
+                onClick={requestCloseNewSub}
+                aria-label="Close add subject modal"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
             <form onSubmit={handleAddSubject} className="space-y-3">
               <div>
                 <label className="block text-xs font-semibold mb-1">Subject Name</label>
@@ -1076,8 +1250,8 @@ export function AdminQuestionBankTab() {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setNewSubOpen(false)}
-                  className="px-3 py-1.5 text-xs text-slate-600 rounded-lg"
+                  onClick={requestCloseNewSub}
+                  className="px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
                 >
                   Cancel
                 </button>

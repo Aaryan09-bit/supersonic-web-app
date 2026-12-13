@@ -77,6 +77,46 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidAuditSnapshotMap(val) {
+      return val == null || (val is map && val.keys().size() <= 40);
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll([
+          'ownerId', 'sourceLogId', 'actorName', 'actorIdentifier', 'actorRole',
+          'actionType', 'action', 'module', 'entityType', 'entityLabel',
+          'details', 'status', 'ipAddress', 'deviceInfo', 'occurredAt', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'sourceLogId', 'actorName', 'actorIdentifier', 'actorRole',
+          'actionType', 'action', 'module', 'entityType', 'entityLabel',
+          'details', 'status', 'ipAddress', 'deviceInfo', 'occurredAt', 'createdAt',
+          'beforeData', 'afterData'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.sourceLogId is string && data.sourceLogId.size() > 0 && data.sourceLogId.size() <= 64 && data.sourceLogId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.actorName is string && data.actorName.size() > 0 && data.actorName.size() <= 120
+        && data.actorIdentifier is string && data.actorIdentifier.size() <= 120
+        && data.actorRole in ['admin', 'teacher', 'student', 'anonymous']
+        && data.actionType in [
+          'ADDED', 'EDITED', 'UPDATED', 'DELETED', 'RESTORED', 'PUBLISHED',
+          'UPLOADED', 'SUBMITTED', 'LOGIN', 'LOGIN_FAILED', 'UNAUTHORIZED', 'RESET'
+        ]
+        && data.action is string && data.action.size() > 0 && data.action.size() <= 160
+        && data.module is string && data.module.size() > 0 && data.module.size() <= 80
+        && data.entityType is string && data.entityType.size() <= 80
+        && data.entityLabel is string && data.entityLabel.size() <= 200
+        && data.details is string && data.details.size() <= 1000
+        && data.status in ['success', 'failed', 'denied']
+        && data.ipAddress is string && data.ipAddress.size() <= 64
+        && data.deviceInfo is string && data.deviceInfo.size() <= 160
+        && data.occurredAt is string && data.occurredAt.size() > 0 && data.occurredAt.size() <= 40
+        && (!('beforeData' in data) || isValidAuditSnapshotMap(data.beforeData))
+        && (!('afterData' in data) || isValidAuditSnapshotMap(data.afterData))
+        && data.createdAt is timestamp;
+    }
+
     match /admins/{adminId} {
       allow get: if isVerifiedUser() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
       allow list: if isAdmin() && resource.data.role == 'admin';
@@ -127,6 +167,18 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'audience']);
       allow delete: if isAdmin() && isValidId(announcementId);
+    }
+
+    match /activityLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId) && resource.data.ownerId == request.auth.uid;
+      allow list: if isAdmin() && resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(logId)
+        && isValidActivityLog(incoming())
+        && incoming().createdAt == request.time
+        && isAdmin();
+      allow update: if false;
+      allow delete: if false;
     }
   }
 }

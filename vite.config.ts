@@ -28,6 +28,9 @@ export default defineConfig(() => {
         },
       },
     ],
+    optimizeDeps: {
+      include: ['jspdf', 'jspdf-autotable', 'recharts', 'lucide-react', 'motion'],
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

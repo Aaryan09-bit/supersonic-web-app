@@ -20,8 +20,14 @@ import {
   exportResultsToPdf,
 } from '../../utils/exportReports';
 import { ResultDetailModal } from '../ResultDetailModal';
+import { useBranding } from '../../context/BrandingContext';
+import type { AdminTabNavigationProps } from './AdminPortal';
 
-export function AdminResultsTab() {
+export function AdminResultsTab({
+  onSubViewChange,
+  can,
+}: AdminTabNavigationProps = {}) {
+  const { branding } = useBranding();
   const [results, setResults] = useState<ResultSummary[]>([]);
   const [teachers, setTeachers] = useState<TeacherRecord[]>([]);
   const [exams, setExams] = useState<ExaminationRecord[]>([]);
@@ -40,8 +46,25 @@ export function AdminResultsTab() {
   const [detailReport, setDetailReport] = useState<DetailedResultReport | null>(null);
   const [loadingReport, setLoadingReport] = useState(false);
 
+  useEffect(() => {
+    if (detailReport) {
+      onSubViewChange?.({
+        trail: ['Detailed Report', detailReport.studentName],
+        onClose: () => setDetailReport(null),
+      });
+    } else {
+      onSubViewChange?.(null);
+    }
+    return () => {
+      onSubViewChange?.(null);
+    };
+  }, [detailReport, onSubViewChange]);
+
+  const [error, setError] = useState('');
+
   async function loadMetaAndResults() {
     setLoading(true);
+    setError('');
     try {
       const qs = new URLSearchParams();
       if (studentName.trim()) qs.set('studentName', studentName.trim());
@@ -56,14 +79,28 @@ export function AdminResultsTab() {
         apiRequest<{ results: ResultSummary[] }>(
           `/api/admin/results?${qs.toString()}`
         ),
-        apiRequest<{ teachers: TeacherRecord[] }>('/api/admin/teachers'),
-        apiRequest<{ exams: ExaminationRecord[] }>('/api/admin/exams'),
-        apiRequest<{ subjects: Subject[] }>('/api/admin/subjects'),
+        !can || can('teachers', 'view')
+          ? apiRequest<{ teachers: TeacherRecord[] }>('/api/admin/teachers').catch(() => ({
+              teachers: [],
+            }))
+          : Promise.resolve({ teachers: [] }),
+        !can || can('tests', 'view') || can('test_scheduling', 'view')
+          ? apiRequest<{ exams: ExaminationRecord[] }>('/api/admin/exams').catch(() => ({
+              exams: [],
+            }))
+          : Promise.resolve({ exams: [] }),
+        !can || can('subjects', 'view')
+          ? apiRequest<{ subjects: Subject[] }>('/api/admin/subjects').catch(() => ({
+              subjects: [],
+            }))
+          : Promise.resolve({ subjects: [] }),
       ]);
       setResults(rRes.results);
       setTeachers(tRes.teachers);
       setExams(eRes.exams);
       setSubjects(sRes.subjects);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load examination results.');
     } finally {
       setLoading(false);
     }
@@ -75,11 +112,14 @@ export function AdminResultsTab() {
 
   async function handleInspect(attemptId: number) {
     setLoadingReport(true);
+    setError('');
     try {
       const res = await apiRequest<{ report: DetailedResultReport }>(
         `/api/admin/results/${attemptId}`
       );
       setDetailReport(res.report);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load detailed result report.');
     } finally {
       setLoadingReport(false);
     }
@@ -97,6 +137,14 @@ export function AdminResultsTab() {
 
   return (
     <div className="space-y-5">
+      {error && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs font-medium text-red-700 dark:text-red-300"
+        >
+          {error}
+        </div>
+      )}
       {/* Filters & Export Toolbar */}
       <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -113,7 +161,7 @@ export function AdminResultsTab() {
             <button
               type="button"
               disabled={results.length === 0}
-              onClick={() => exportResultsToExcel(results)}
+              onClick={() => exportResultsToExcel(results, undefined, branding)}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#172B4D] dark:text-slate-200 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] border border-[#CBDDF5] dark:border-slate-700 rounded-lg disabled:opacity-50 whitespace-nowrap"
             >
               <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
@@ -122,7 +170,7 @@ export function AdminResultsTab() {
             <button
               type="button"
               disabled={results.length === 0}
-              onClick={() => exportResultsToPdf(results)}
+              onClick={() => exportResultsToPdf(results, undefined, branding)}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#2196F3] hover:bg-[#1976D2] rounded-lg disabled:opacity-50 whitespace-nowrap"
             >
               <Download className="w-4 h-4" />
@@ -331,6 +379,11 @@ export function AdminResultsTab() {
         <ResultDetailModal
           report={detailReport}
           onClose={() => setDetailReport(null)}
+          breadcrumbTrail={[
+            'Dashboard',
+            'Performance Reports',
+            `${detailReport.studentName} (${detailReport.examTitle})`,
+          ]}
         />
       )}
     </div>

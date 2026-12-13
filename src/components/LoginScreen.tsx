@@ -6,20 +6,27 @@ import {
   GraduationCap,
   Lock,
   User as UserIcon,
+  ArrowLeft,
   ArrowRight,
   Moon,
   Sun,
   CheckCircle2,
+  AlertCircle,
+  X,
 } from 'lucide-react';
-import { signInWithPopup } from 'firebase/auth';
-import { auth, googleProvider } from '../lib/firebase';
 import { apiRequest, setAuthToken } from '../lib/api';
+import { useBranding } from '../context/BrandingContext';
 import type { AuthUser, UserRole } from '../types';
+import { BrandLogo } from './BrandLogo';
+import { PasswordInput } from './PasswordInput';
+import { UnsavedChangesModal } from './UnsavedChangesModal';
 
 interface LoginScreenProps {
   initialPortal: UserRole;
   onPortalChange: (portal: UserRole) => void;
   onAuthenticated: (user: AuthUser, token: string) => void;
+  sessionNotice?: string;
+  onDismissSessionNotice?: () => void;
   darkMode: boolean;
   onToggleDarkMode: () => void;
 }
@@ -65,9 +72,12 @@ export function LoginScreen({
   initialPortal,
   onPortalChange,
   onAuthenticated,
+  sessionNotice,
+  onDismissSessionNotice,
   darkMode,
   onToggleDarkMode,
 }: LoginScreenProps) {
+  const { branding } = useBranding();
   const [portal, setPortal] = useState<UserRole>(initialPortal);
   const [identifier, setIdentifier] = useState(
     initialPortal === 'admin' ? 'admin' : ''
@@ -79,6 +89,7 @@ export function LoginScreen({
   // First-run Admin Claim state
   const [adminStatusLoaded, setAdminStatusLoaded] = useState(false);
   const [adminClaimed, setAdminClaimed] = useState(true);
+  const [claimDeveloperEmail, setClaimDeveloperEmail] = useState('');
   const [claimName, setClaimName] = useState('Institute Administrator');
   const [claimPassword, setClaimPassword] = useState('');
   const [claimConfirm, setClaimConfirm] = useState('');
@@ -89,6 +100,26 @@ export function LoginScreen({
   const [forgotNote, setForgotNote] = useState('');
   const [forgotMsg, setForgotMsg] = useState('');
   const [forgotErr, setForgotErr] = useState('');
+  const [forgotDiscardOpen, setForgotDiscardOpen] = useState(false);
+
+  const forgotDirty = Boolean(forgotId.trim() || forgotNote.trim());
+
+  function requestCloseForgot() {
+    if (forgotDirty) {
+      setForgotDiscardOpen(true);
+      return;
+    }
+    setForgotOpen(false);
+  }
+
+  function discardForgot() {
+    setForgotDiscardOpen(false);
+    setForgotId('');
+    setForgotNote('');
+    setForgotErr('');
+    setForgotMsg('');
+    setForgotOpen(false);
+  }
 
   useEffect(() => {
     setPortal(initialPortal);
@@ -121,6 +152,7 @@ export function LoginScreen({
   async function handleStandardLogin(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    onDismissSessionNotice?.();
     setLoading(true);
     try {
       const res = await apiRequest<{ token: string; user: AuthUser }>(
@@ -142,6 +174,10 @@ export function LoginScreen({
   async function handleAdminClaim(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    if (!claimDeveloperEmail.trim() || !claimDeveloperEmail.includes('@')) {
+      setError('Please enter the authorized developer email address.');
+      return;
+    }
     if (claimPassword.length < 8) {
       setError('Administrator password must be at least 8 characters.');
       return;
@@ -156,7 +192,11 @@ export function LoginScreen({
         '/api/auth/admin-claim',
         {
           method: 'POST',
-          body: { fullName: claimName, password: claimPassword },
+          body: {
+            developerEmail: claimDeveloperEmail.trim(),
+            fullName: claimName,
+            password: claimPassword,
+          },
         }
       );
       setAdminClaimed(true);
@@ -164,28 +204,6 @@ export function LoginScreen({
       onAuthenticated(res.user, res.token);
     } catch (err: any) {
       setError(err?.message || 'Could not configure admin password.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleGoogleAdminSignIn() {
-    setError('');
-    setLoading(true);
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      const idToken = await cred.user.getIdToken();
-      const res = await apiRequest<{ token: string; user: AuthUser }>(
-        '/api/auth/google-admin',
-        {
-          method: 'POST',
-          body: { idToken },
-        }
-      );
-      setAuthToken(res.token);
-      onAuthenticated(res.user, res.token);
-    } catch (err: any) {
-      setError(err?.message || 'Google Admin Sign-In could not be completed.');
     } finally {
       setLoading(false);
     }
@@ -219,26 +237,24 @@ export function LoginScreen({
   const showAdminClaimForm = portal === 'admin' && adminStatusLoaded && !adminClaimed;
 
   return (
-    <div className="min-h-screen bg-[#F3F8FF] dark:bg-slate-950 flex flex-col">
+    <div className="min-h-screen bg-[var(--app-login-bg)] dark:bg-slate-950 flex flex-col">
       {/* Clean 3-Zone Top Bar */}
-      <header className="bg-white dark:bg-slate-900 border-b border-[#DCE8F8] dark:border-slate-800 px-6 lg:px-10 h-16 flex items-center justify-between gap-6">
-        <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
-          <div className="w-9 h-9 rounded-lg bg-[#2196F3] text-white flex items-center justify-center">
-            <GraduationCap className="w-5 h-5" />
-          </div>
-          <span className="font-display font-extrabold text-sm sm:text-base tracking-tight text-[#172B4D] dark:text-white">
-            SUPER SONIC COMPUTERS EDUCATION
+      <header className="bg-[var(--app-header-bg)] dark:bg-slate-900 border-b border-[var(--app-header-border)] dark:border-slate-800 text-[var(--app-header-text)] dark:text-slate-100 px-6 lg:px-10 min-h-[64px] py-2 flex items-center justify-between gap-6">
+        <div className="flex items-center gap-3 whitespace-nowrap shrink-0 min-w-0">
+          <BrandLogo variant="login" />
+          <span className="font-display font-extrabold text-sm sm:text-base tracking-tight text-[var(--app-header-text)] dark:text-white truncate max-w-[210px] sm:max-w-none">
+            {branding.application.appName}
           </span>
         </div>
 
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300">
+        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[var(--app-header-muted)] dark:text-slate-300">
           <button
             type="button"
             onClick={() => switchPortal('student')}
             className={`whitespace-nowrap shrink-0 transition-colors ${
               portal === 'student'
-                ? 'text-[#2196F3] font-semibold'
-                : 'hover:text-[#172B4D] dark:hover:text-white'
+                ? 'text-[var(--app-primary-text)] font-semibold'
+                : 'hover:text-[var(--app-header-text)] dark:hover:text-white'
             }`}
           >
             Student Portal
@@ -248,8 +264,8 @@ export function LoginScreen({
             onClick={() => switchPortal('teacher')}
             className={`whitespace-nowrap shrink-0 transition-colors ${
               portal === 'teacher'
-                ? 'text-[#2196F3] font-semibold'
-                : 'hover:text-[#172B4D] dark:hover:text-white'
+                ? 'text-[var(--app-primary-text)] font-semibold'
+                : 'hover:text-[var(--app-header-text)] dark:hover:text-white'
             }`}
           >
             Teacher Portal
@@ -259,8 +275,8 @@ export function LoginScreen({
             onClick={() => switchPortal('admin')}
             className={`whitespace-nowrap shrink-0 transition-colors ${
               portal === 'admin'
-                ? 'text-[#2196F3] font-semibold'
-                : 'hover:text-[#172B4D] dark:hover:text-white'
+                ? 'text-[var(--app-primary-text)] font-semibold'
+                : 'hover:text-[var(--app-header-text)] dark:hover:text-white'
             }`}
           >
             Admin Portal
@@ -271,7 +287,7 @@ export function LoginScreen({
           type="button"
           onClick={onToggleDarkMode}
           aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-          className="p-2 rounded-lg border border-[#DCE8F8] dark:border-slate-700 text-[#172B4D] dark:text-slate-200 hover:bg-[#F3F8FF] dark:hover:bg-slate-800 transition-colors shrink-0"
+          className="p-2 rounded-lg border border-[var(--app-border)] dark:border-slate-700 text-[var(--app-header-text)] dark:text-slate-200 hover:bg-black/5 dark:hover:bg-slate-800 transition-colors shrink-0"
         >
           {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
         </button>
@@ -284,17 +300,19 @@ export function LoginScreen({
           <section className="lg:col-span-6 relative rounded-2xl overflow-hidden border border-[#DCE8F8] dark:border-slate-800 bg-[#172B4D] min-h-[280px] lg:min-h-[540px] flex flex-col justify-end">
             <img
               src="/src/assets/images/institute_computer_lab_1795353963522.jpg"
-              alt="Super Sonic Computers Education computer training laboratory"
+              alt={`${branding.application.instituteName} computer training laboratory`}
               referrerPolicy="no-referrer"
               className="absolute inset-0 w-full h-full object-cover"
             />
             <div className="absolute inset-0 bg-gradient-to-t from-[#0D1B33]/95 via-[#172B4D]/65 to-[#172B4D]/20" />
             <div className="relative z-10 p-6 sm:p-8 text-white space-y-4">
-              <div className="text-xs font-semibold tracking-wide text-[#90CAF9]">
-                ONLINE EXAMINATION & STUDENT PERFORMANCE PLATFORM
-              </div>
+              {branding.application.tagline && (
+                <div className="text-xs font-semibold tracking-wide text-[#90CAF9]">
+                  {branding.application.tagline}
+                </div>
+              )}
               <h1 className="text-2xl sm:text-3xl font-extrabold leading-tight">
-                SUPER SONIC COMPUTERS EDUCATION
+                {branding.application.loginPageTitle || branding.application.appName}
               </h1>
               <p className="text-sm text-slate-200 leading-relaxed max-w-md">
                 Conduct timed MCQ assessments, extract structured question banks directly from PDF papers, and track individual student progress across every subject.
@@ -359,8 +377,48 @@ export function LoginScreen({
                 </p>
               </div>
 
+              {sessionNotice && (
+                <div
+                  role="alert"
+                  className="mb-5 p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs font-medium text-amber-800 dark:text-amber-200 flex items-start justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                    <span>{sessionNotice}</span>
+                  </div>
+                  {onDismissSessionNotice && (
+                    <button
+                      type="button"
+                      onClick={onDismissSessionNotice}
+                      aria-label="Dismiss session notice"
+                      className="p-0.5 rounded text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/60 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
+
               {showAdminClaimForm ? (
                 <form onSubmit={handleAdminClaim} className="space-y-4">
+                  <div>
+                    <label
+                      htmlFor="claim-developer-email"
+                      className="block text-xs font-semibold text-[#172B4D] dark:text-slate-200 mb-1.5"
+                    >
+                      Developer Email Verification
+                    </label>
+                    <input
+                      id="claim-developer-email"
+                      type="email"
+                      required
+                      autoComplete="email"
+                      value={claimDeveloperEmail}
+                      onChange={(e) => setClaimDeveloperEmail(e.target.value)}
+                      placeholder="Enter authorized developer email"
+                      className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#172B4D] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2196F3]"
+                    />
+                  </div>
                   <div>
                     <label
                       htmlFor="claim-name"
@@ -384,15 +442,16 @@ export function LoginScreen({
                     >
                       Create Admin Password (min 8 characters)
                     </label>
-                    <input
+                    <PasswordInput
                       id="claim-password"
-                      type="password"
                       required
                       minLength={8}
+                      autoComplete="new-password"
                       value={claimPassword}
                       onChange={(e) => setClaimPassword(e.target.value)}
                       placeholder="Choose a strong password"
-                      className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#172B4D] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2196F3]"
+                      resetKey={portal}
+                      toggleLabelContext="admin password"
                     />
                   </div>
                   <div>
@@ -402,15 +461,16 @@ export function LoginScreen({
                     >
                       Confirm Admin Password
                     </label>
-                    <input
+                    <PasswordInput
                       id="claim-confirm"
-                      type="password"
                       required
                       minLength={8}
+                      autoComplete="new-password"
                       value={claimConfirm}
                       onChange={(e) => setClaimConfirm(e.target.value)}
                       placeholder="Re-enter password"
-                      className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#172B4D] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2196F3]"
+                      resetKey={portal}
+                      toggleLabelContext="confirm admin password"
                     />
                   </div>
 
@@ -430,26 +490,6 @@ export function LoginScreen({
                   >
                     {loading ? 'Setting up Admin...' : 'Claim Admin Account & Enter'}
                     <ArrowRight className="w-4 h-4" />
-                  </button>
-
-                  <div className="relative py-2">
-                    <div className="absolute inset-0 flex items-center">
-                      <div className="w-full border-t border-[#E6F0FC] dark:border-slate-800" />
-                    </div>
-                    <div className="relative flex justify-center text-xs">
-                      <span className="bg-white dark:bg-slate-900 px-2 text-slate-400">
-                        or continue with Institute Google Account
-                      </span>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={handleGoogleAdminSignIn}
-                    className="w-full py-2.5 px-4 text-sm font-semibold text-[#172B4D] dark:text-slate-100 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] dark:hover:bg-slate-700 border border-[#CBDDF5] dark:border-slate-700 rounded-lg transition-colors"
-                  >
-                    Sign in with Google (Admin)
                   </button>
                 </form>
               ) : (
@@ -496,19 +536,17 @@ export function LoginScreen({
                         Forgot password?
                       </button>
                     </div>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="login-password"
-                        type="password"
-                        required
-                        autoComplete="current-password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Enter your password"
-                        className="w-full pl-10 pr-3.5 py-2.5 text-sm rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#172B4D] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2196F3]"
-                      />
-                    </div>
+                    <PasswordInput
+                      id="login-password"
+                      required
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      leftIcon={<Lock className="w-4 h-4" />}
+                      resetKey={portal}
+                      toggleLabelContext={`${portal} password`}
+                    />
                   </div>
 
                   {error && (
@@ -528,17 +566,6 @@ export function LoginScreen({
                     {loading ? 'Signing in...' : `Sign In to ${meta.label}`}
                     <ArrowRight className="w-4 h-4" />
                   </button>
-
-                  {portal === 'admin' && (
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={handleGoogleAdminSignIn}
-                      className="w-full py-2.5 px-4 text-sm font-semibold text-[#172B4D] dark:text-slate-100 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] dark:hover:bg-slate-700 border border-[#CBDDF5] dark:border-slate-700 rounded-lg transition-colors"
-                    >
-                      Sign in with Google (Admin)
-                    </button>
-                  )}
                 </form>
               )}
             </div>
@@ -564,6 +591,12 @@ export function LoginScreen({
         </div>
       </main>
 
+      {branding.application.footerText && (
+        <footer className="px-6 py-4 border-t border-[var(--app-border)] dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 text-center">
+          {branding.application.footerText}
+        </footer>
+      )}
+
       {/* Forgot Password Modal */}
       {forgotOpen && (
         <div className="fixed inset-0 z-50 bg-[#172B4D]/50 flex items-center justify-center p-4">
@@ -573,12 +606,38 @@ export function LoginScreen({
             aria-labelledby="forgot-pw-title"
             className="w-full max-w-md bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-6 space-y-4"
           >
-            <h3
-              id="forgot-pw-title"
-              className="text-lg font-bold text-[#172B4D] dark:text-white"
-            >
-              Request Password Reset
-            </h3>
+            <div className="flex items-center justify-between gap-3 pb-3 border-b border-[#E6F0FC] dark:border-slate-800">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={requestCloseForgot}
+                  aria-label="Go back to login"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-[#F8FBFF] dark:bg-slate-800 hover:bg-[#EBF5FF] dark:hover:bg-slate-700 text-xs font-semibold text-[#172B4D] dark:text-white shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-[#2196F3]" aria-hidden="true" />
+                  Back
+                </button>
+                <div className="min-w-0">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {meta.label} → Reset Password
+                  </div>
+                  <h3
+                    id="forgot-pw-title"
+                    className="text-base font-bold text-[#172B4D] dark:text-white truncate"
+                  >
+                    Request Password Reset
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={requestCloseForgot}
+                aria-label="Close password reset dialog"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
             <p className="text-xs text-slate-600 dark:text-slate-400">
               Submit your ID or username below. The Super Sonic Computers Education Administrator will verify your identity and issue a new password.
             </p>
@@ -623,7 +682,7 @@ export function LoginScreen({
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setForgotOpen(false)}
+                  onClick={requestCloseForgot}
                   className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
                 >
                   Close
@@ -639,6 +698,13 @@ export function LoginScreen({
           </div>
         </div>
       )}
+
+      <UnsavedChangesModal
+        open={forgotDiscardOpen}
+        onStay={() => setForgotDiscardOpen(false)}
+        onDiscard={discardForgot}
+        message="You have entered password reset details that have not been submitted. Discard and return to login?"
+      />
     </div>
   );
 }

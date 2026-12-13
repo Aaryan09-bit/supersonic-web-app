@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeft,
+  ChevronRight,
   Plus,
   Search,
   Eye,
@@ -11,6 +13,7 @@ import {
   RefreshCw,
   Copy,
   Check,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -31,6 +34,9 @@ import type {
   TeacherRecord,
 } from '../../types';
 import { ResultDetailModal } from '../ResultDetailModal';
+import { PasswordInput } from '../PasswordInput';
+import { BulkStudentImportModal } from './BulkStudentImportModal';
+import type { AdminTabNavigationProps } from './AdminPortal';
 
 const COURSES = [
   'DCA',
@@ -51,7 +57,20 @@ function randomPassword() {
   return out;
 }
 
-export function AdminStudentsTab() {
+export function AdminStudentsTab({
+  onSubViewChange,
+  onDirtyChange,
+  guardAction,
+  can,
+  preferences,
+}: AdminTabNavigationProps = {}) {
+  const canAdd = can ? can('students', 'add') : true;
+  const canEdit = can ? can('students', 'edit') : true;
+  const canManage = can ? can('students', 'manage') || can('students', 'edit') : true;
+  const canDelete = can ? can('students', 'delete') : true;
+  const isReadOnly = !canAdd && !canEdit && !canManage && !canDelete;
+  const showCreator = Boolean(preferences?.showCreatorColumn);
+  const rowsPerPage = preferences?.tableRowsPerPage || 15;
   const [students, setStudents] = useState<StudentRecord[]>([]);
   const [teachers, setTeachers] = useState<TeacherRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -75,6 +94,7 @@ export function AdminStudentsTab() {
   const [formUsername, setFormUsername] = useState('');
   const [formPassword, setFormPassword] = useState('');
   const [formError, setFormError] = useState('');
+  const [formDirty, setFormDirty] = useState(false);
   const [saving, setSaving] = useState(false);
 
   // Newly created credentials card
@@ -89,17 +109,105 @@ export function AdminStudentsTab() {
   // Reset Password modal
   const [resetTarget, setResetTarget] = useState<StudentRecord | null>(null);
   const [resetPw, setResetPw] = useState('');
+  const [resetDirty, setResetDirty] = useState(false);
 
   // Student Profile modal
   const [profileData, setProfileData] = useState<any | null>(null);
   const [detailReport, setDetailReport] = useState<DetailedResultReport | null>(null);
+
+  // Bulk CSV Import modal
+  const [bulkModalOpen, setBulkModalOpen] = useState(false);
+  const [bulkDirty, setBulkDirty] = useState(false);
+
+  const isDirty =
+    (modalOpen && formDirty) ||
+    (Boolean(resetTarget) && resetDirty) ||
+    (bulkModalOpen && bulkDirty);
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (detailReport) {
+      onSubViewChange?.({
+        trail: profileData
+          ? [profileData.profile.fullName, 'Question Report']
+          : ['Question Report'],
+        onClose: () => setDetailReport(null),
+      });
+    } else if (profileData) {
+      onSubViewChange?.({
+        trail: ['Student Profile', profileData.profile.fullName],
+        onClose: () => setProfileData(null),
+      });
+    } else if (bulkModalOpen) {
+      onSubViewChange?.({
+        trail: ['Bulk CSV Registration'],
+        onClose: () => {
+          setBulkModalOpen(false);
+          setBulkDirty(false);
+        },
+      });
+    } else if (resetTarget) {
+      onSubViewChange?.({
+        trail: ['Reset Password', resetTarget.fullName],
+        onClose: () => {
+          setResetTarget(null);
+          setResetPw('');
+          setResetDirty(false);
+        },
+      });
+    } else if (modalOpen) {
+      onSubViewChange?.({
+        trail: [editingStudent ? `Edit ${editingStudent.fullName}` : 'Register New Student'],
+        onClose: () => {
+          setModalOpen(false);
+          setFormDirty(false);
+        },
+      });
+    } else {
+      onSubViewChange?.(null);
+    }
+    return () => {
+      onSubViewChange?.(null);
+    };
+  }, [detailReport, profileData, bulkModalOpen, resetTarget, modalOpen, editingStudent, onSubViewChange]);
+
+  function requestCloseModal() {
+    const closeFn = () => {
+      setModalOpen(false);
+      setFormDirty(false);
+    };
+    if (guardAction) {
+      guardAction(closeFn, formDirty);
+    } else {
+      closeFn();
+    }
+  }
+
+  function requestCloseReset() {
+    const closeFn = () => {
+      setResetTarget(null);
+      setResetPw('');
+      setResetDirty(false);
+    };
+    if (guardAction) {
+      guardAction(closeFn, resetDirty);
+    } else {
+      closeFn();
+    }
+  }
 
   async function loadStudents() {
     setLoading(true);
     try {
       const qs = new URLSearchParams({
         page: String(page),
-        limit: '12',
+        limit: String(rowsPerPage),
         status: statusFilter,
       });
       if (search.trim()) qs.set('search', search.trim());
@@ -109,7 +217,11 @@ export function AdminStudentsTab() {
         apiRequest<{ students: StudentRecord[]; pagination: any }>(
           `/api/admin/students?${qs.toString()}`
         ),
-        apiRequest<{ teachers: TeacherRecord[] }>('/api/admin/teachers'),
+        !can || can('teachers', 'view')
+          ? apiRequest<{ teachers: TeacherRecord[] }>('/api/admin/teachers').catch(() => ({
+              teachers: [],
+            }))
+          : Promise.resolve({ teachers: [] }),
       ]);
       setStudents(sRes.students);
       setTotalPages(sRes.pagination.totalPages);
@@ -136,6 +248,7 @@ export function AdminStudentsTab() {
     setFormTeacherId(teachers[0]?.id ? String(teachers[0].id) : '');
     const pw = randomPassword();
     setFormPassword(pw);
+    setFormDirty(false);
     try {
       const next = await apiRequest<{ studentCode: string }>(
         '/api/admin/students/next-code'
@@ -160,6 +273,7 @@ export function AdminStudentsTab() {
     setFormTeacherId(student.teacherId ? String(student.teacherId) : '');
     setFormUsername(student.username);
     setFormPassword('');
+    setFormDirty(false);
     setModalOpen(true);
   }
 
@@ -206,6 +320,7 @@ export function AdminStudentsTab() {
         });
         setFeedback(`Created student ${res.fullName} (${res.studentCode}).`);
       }
+      setFormDirty(false);
       setModalOpen(false);
       loadStudents();
     } catch (err: any) {
@@ -258,6 +373,7 @@ export function AdminStudentsTab() {
       });
       setResetTarget(null);
       setResetPw('');
+      setResetDirty(false);
       setFeedback(`Password reset for ${resetTarget.fullName}.`);
     } catch (err: any) {
       setFeedback(err?.message || 'Failed to reset password.');
@@ -359,14 +475,35 @@ export function AdminStudentsTab() {
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#2196F3] hover:bg-[#1976D2] rounded-lg transition-colors whitespace-nowrap"
-        >
-          <Plus className="w-4 h-4" />
-          Add New Student
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canAdd ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setBulkDirty(false);
+                  setBulkModalOpen(true);
+                }}
+                className="inline-flex items-center gap-2 px-3.5 py-2.5 text-sm font-semibold text-[#1565C0] dark:text-[#64B5F6] bg-[#EBF5FF] dark:bg-slate-800 border border-[#CBDDF5] dark:border-slate-700 hover:bg-[#D9ECFF] dark:hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <Upload className="w-4 h-4" />
+                Bulk CSV Import
+              </button>
+              <button
+                type="button"
+                onClick={openCreateModal}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#2196F3] hover:bg-[#1976D2] rounded-lg transition-colors whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                Add New Student
+              </button>
+            </>
+          ) : isReadOnly ? (
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 px-3 py-1.5 rounded-lg border border-[#DCE8F8] dark:border-slate-700 bg-[#F8FBFF] dark:bg-slate-800/70">
+              View-Only Access
+            </span>
+          ) : null}
+        </div>
       </div>
 
       {/* Feedback or Issued Credentials Banner */}
@@ -421,19 +558,20 @@ export function AdminStudentsTab() {
                 <th className="py-3 px-4 font-semibold">Contact</th>
                 <th className="py-3 px-4 font-semibold text-right">Tests / Avg</th>
                 <th className="py-3 px-4 font-semibold">Status</th>
+                {showCreator && <th className="py-3 px-4 font-semibold">Created By</th>}
                 <th className="py-3 px-4 font-semibold text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#EEF5FD] dark:divide-slate-800/80">
               {loading ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-slate-500">
+                  <td colSpan={showCreator ? 8 : 7} className="py-10 text-center text-slate-500">
                     Loading students...
                   </td>
                 </tr>
               ) : students.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-slate-500">
+                  <td colSpan={showCreator ? 8 : 7} className="py-10 text-center text-slate-500">
                     No students match your filters.
                   </td>
                 </tr>
@@ -480,6 +618,11 @@ export function AdminStudentsTab() {
                         {stu.isActive ? 'Active' : 'Deactivated'}
                       </span>
                     </td>
+                    {showCreator && (
+                      <td className="py-3 px-4 text-xs text-slate-500 dark:text-slate-400">
+                        {stu.createdByName || '—'}
+                      </td>
+                    )}
                     <td className="py-3 px-4">
                       <div className="flex items-center justify-end gap-1">
                         <button
@@ -491,49 +634,58 @@ export function AdminStudentsTab() {
                         >
                           <Eye className="w-4 h-4" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(stu)}
-                          aria-label={`Edit ${stu.fullName}`}
-                          title="Edit Student"
-                          className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        >
-                          <Edit3 className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setResetTarget(stu);
-                            setResetPw(randomPassword());
-                          }}
-                          aria-label={`Reset password for ${stu.fullName}`}
-                          title="Reset Password"
-                          className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        >
-                          <KeyRound className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleToggleActive(stu)}
-                          aria-label={`${stu.isActive ? 'Deactivate' : 'Activate'} ${stu.fullName}`}
-                          title={stu.isActive ? 'Deactivate' : 'Activate'}
-                          className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        >
-                          {stu.isActive ? (
-                            <UserX className="w-4 h-4 text-amber-600" />
-                          ) : (
-                            <UserCheck className="w-4 h-4 text-emerald-600" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteStudent(stu)}
-                          aria-label={`Delete ${stu.fullName}`}
-                          title="Delete Student"
-                          className="p-2 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(stu)}
+                            aria-label={`Edit ${stu.fullName}`}
+                            title="Edit Student"
+                            className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
+                        )}
+                        {canManage && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setResetTarget(stu);
+                              setResetPw(randomPassword());
+                              setResetDirty(false);
+                            }}
+                            aria-label={`Reset password for ${stu.fullName}`}
+                            title="Reset Password"
+                            className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <KeyRound className="w-4 h-4" />
+                          </button>
+                        )}
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleActive(stu)}
+                            aria-label={`${stu.isActive ? 'Deactivate' : 'Activate'} ${stu.fullName}`}
+                            title={stu.isActive ? 'Deactivate' : 'Activate'}
+                            className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            {stu.isActive ? (
+                              <UserX className="w-4 h-4 text-amber-600" />
+                            ) : (
+                              <UserCheck className="w-4 h-4 text-emerald-600" />
+                            )}
+                          </button>
+                        )}
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteStudent(stu)}
+                            aria-label={`Delete ${stu.fullName}`}
+                            title="Delete Student"
+                            className="p-2 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -578,24 +730,44 @@ export function AdminStudentsTab() {
             aria-labelledby="student-modal-title"
             className="w-full max-w-lg bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-6"
           >
-            <div className="flex items-center justify-between mb-4">
-              <h2
-                id="student-modal-title"
-                className="text-lg font-bold text-[#172B4D] dark:text-white"
-              >
-                {editingStudent ? 'Edit Student Information' : 'Register New Student'}
-              </h2>
+            <div className="flex items-center justify-between gap-3 mb-4 pb-3 border-b border-[#E6F0FC] dark:border-slate-800">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={requestCloseModal}
+                  aria-label="Go back to students list"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-[#F8FBFF] dark:bg-slate-800 hover:bg-[#EBF5FF] dark:hover:bg-slate-700 text-xs font-semibold text-[#172B4D] dark:text-white shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-[#2196F3]" aria-hidden="true" />
+                  Back
+                </button>
+                <div className="min-w-0">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    Dashboard → Students → {editingStudent ? 'Edit Student' : 'New Student'}
+                  </div>
+                  <h2
+                    id="student-modal-title"
+                    className="text-base sm:text-lg font-bold text-[#172B4D] dark:text-white truncate"
+                  >
+                    {editingStudent ? 'Edit Student Information' : 'Register New Student'}
+                  </h2>
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => setModalOpen(false)}
+                onClick={requestCloseModal}
                 aria-label="Close modal"
-                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveStudent} className="space-y-4">
+            <form
+              onSubmit={handleSaveStudent}
+              onChange={() => setFormDirty(true)}
+              className="space-y-4"
+            >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
@@ -605,7 +777,10 @@ export function AdminStudentsTab() {
                     type="text"
                     required
                     value={formName}
-                    onChange={(e) => setFormName(e.target.value)}
+                    onChange={(e) => {
+                      setFormName(e.target.value);
+                      setFormDirty(true);
+                    }}
                     placeholder="e.g. Kabir Sharma"
                     className="w-full px-3 py-2 text-sm rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#172B4D] dark:text-white"
                   />
@@ -622,6 +797,7 @@ export function AdminStudentsTab() {
                     onChange={(e) => {
                       setFormCode(e.target.value);
                       if (!editingStudent) setFormUsername(e.target.value);
+                      setFormDirty(true);
                     }}
                     className="w-full px-3 py-2 text-sm font-mono-tabular rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#172B4D] dark:text-white disabled:opacity-60"
                   />
@@ -706,24 +882,37 @@ export function AdminStudentsTab() {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    <label
+                      htmlFor="create-student-password"
+                      className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1"
+                    >
                       Initial Password *
                     </label>
                     <div className="flex gap-1.5">
-                      <input
-                        type="text"
+                      <PasswordInput
+                        id="create-student-password"
                         required
                         minLength={6}
+                        autoComplete="new-password"
                         value={formPassword}
-                        onChange={(e) => setFormPassword(e.target.value)}
-                        className="w-full px-3 py-2 text-sm font-mono-tabular rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#172B4D] dark:text-white"
+                        onChange={(e) => {
+                          setFormPassword(e.target.value);
+                          setFormDirty(true);
+                        }}
+                        wrapperClassName="flex-1"
+                        inputClassName="py-2 font-mono-tabular"
+                        resetKey={modalOpen}
+                        toggleLabelContext="initial student password"
                       />
                       <button
                         type="button"
-                        onClick={() => setFormPassword(randomPassword())}
+                        onClick={() => {
+                          setFormPassword(randomPassword());
+                          setFormDirty(true);
+                        }}
                         title="Generate Password"
                         aria-label="Generate secure password"
-                        className="px-2.5 rounded-lg border border-[#CBDDF5] dark:border-slate-700 hover:bg-[#F3F8FF] dark:hover:bg-slate-800"
+                        className="px-2.5 rounded-lg border border-[#CBDDF5] dark:border-slate-700 hover:bg-[#F3F8FF] dark:hover:bg-slate-800 shrink-0"
                       >
                         <RefreshCw className="w-4 h-4 text-[#2196F3]" />
                       </button>
@@ -741,7 +930,7 @@ export function AdminStudentsTab() {
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setModalOpen(false)}
+                  onClick={requestCloseModal}
                   className="px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
                 >
                   Cancel
@@ -766,31 +955,77 @@ export function AdminStudentsTab() {
       {/* Reset Password Modal */}
       {resetTarget && (
         <div className="fixed inset-0 z-50 bg-[#172B4D]/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-6">
-            <h3 className="text-base font-bold text-[#172B4D] dark:text-white mb-1">
-              Reset Password — {resetTarget.fullName}
-            </h3>
-            <p className="text-xs text-slate-500 mb-4 font-mono-tabular">
-              Student ID: {resetTarget.studentCode}
-            </p>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reset-student-pw-title"
+            className="w-full max-w-md bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl p-6"
+          >
+            <div className="flex items-center justify-between gap-3 mb-4 pb-3 border-b border-[#E6F0FC] dark:border-slate-800">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={requestCloseReset}
+                  aria-label="Go back to students list"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-[#F8FBFF] dark:bg-slate-800 hover:bg-[#EBF5FF] dark:hover:bg-slate-700 text-xs font-semibold text-[#172B4D] dark:text-white shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-[#2196F3]" aria-hidden="true" />
+                  Back
+                </button>
+                <div className="min-w-0">
+                  <div className="text-[11px] text-slate-500 font-mono-tabular truncate">
+                    Students → Reset Password ({resetTarget.studentCode})
+                  </div>
+                  <h3
+                    id="reset-student-pw-title"
+                    className="text-base font-bold text-[#172B4D] dark:text-white truncate"
+                  >
+                    {resetTarget.fullName}
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={requestCloseReset}
+                aria-label="Close reset password modal"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
             <form onSubmit={handleResetPassword} className="space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                <label
+                  htmlFor="reset-student-password"
+                  className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1"
+                >
                   New Password
                 </label>
                 <div className="flex gap-2">
-                  <input
-                    type="text"
+                  <PasswordInput
+                    id="reset-student-password"
                     required
                     minLength={6}
+                    autoComplete="new-password"
                     value={resetPw}
-                    onChange={(e) => setResetPw(e.target.value)}
-                    className="flex-1 px-3 py-2 text-sm font-mono-tabular rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#172B4D] dark:text-white"
+                    onChange={(e) => {
+                      setResetPw(e.target.value);
+                      setResetDirty(true);
+                    }}
+                    wrapperClassName="flex-1"
+                    inputClassName="py-2 font-mono-tabular"
+                    resetKey={resetTarget.id}
+                    toggleLabelContext="new student password"
                   />
                   <button
                     type="button"
-                    onClick={() => setResetPw(randomPassword())}
-                    className="px-3 rounded-lg border border-[#CBDDF5] dark:border-slate-700 hover:bg-[#F3F8FF]"
+                    onClick={() => {
+                      setResetPw(randomPassword());
+                      setResetDirty(true);
+                    }}
+                    title="Generate Password"
+                    aria-label="Generate random student password"
+                    className="px-3 rounded-lg border border-[#CBDDF5] dark:border-slate-700 hover:bg-[#F3F8FF] dark:hover:bg-slate-800 shrink-0"
                   >
                     <RefreshCw className="w-4 h-4 text-[#2196F3]" />
                   </button>
@@ -799,8 +1034,8 @@ export function AdminStudentsTab() {
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setResetTarget(null)}
-                  className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 rounded-lg"
+                  onClick={requestCloseReset}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
                 >
                   Cancel
                 </button>
@@ -818,13 +1053,51 @@ export function AdminStudentsTab() {
 
       {/* Individual Student Profile & Performance Modal */}
       {profileData && (
-        <div className="fixed inset-0 z-50 bg-[#172B4D]/55 overflow-y-auto p-4 sm:p-6 flex justify-center items-start">
+        <div className="fixed inset-0 z-50 bg-[#172B4D]/55 overflow-y-auto p-3 sm:p-6 flex justify-center items-start">
           <div
             role="dialog"
             aria-modal="true"
             className="w-full max-w-5xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 rounded-xl my-4 overflow-hidden"
           >
-            <div className="px-6 py-5 border-b border-[#E6F0FC] dark:border-slate-800 flex items-start justify-between gap-4">
+            {/* Top-Left Back & Breadcrumb Bar */}
+            <div className="px-4 sm:px-6 py-3 border-b border-[#EEF5FD] dark:border-slate-800 bg-[#FAFCFF] dark:bg-slate-900/70 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setProfileData(null)}
+                  aria-label="Go back to students list"
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border border-[#CBDDF5] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#EBF5FF] dark:hover:bg-slate-700 text-xs font-semibold text-[#172B4D] dark:text-white shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-[#2196F3]" aria-hidden="true" />
+                  Back
+                </button>
+                <nav aria-label="Student profile breadcrumb" className="min-w-0 overflow-x-auto">
+                  <ol className="flex items-center gap-1.5 text-xs whitespace-nowrap">
+                    <li className="text-slate-500 dark:text-slate-400">Dashboard</li>
+                    <li className="inline-flex items-center gap-1.5">
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                      <span className="text-slate-500 dark:text-slate-400">Students</span>
+                    </li>
+                    <li className="inline-flex items-center gap-1.5">
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                      <span className="font-semibold text-[#172B4D] dark:text-white">
+                        {profileData.profile.fullName}
+                      </span>
+                    </li>
+                  </ol>
+                </nav>
+              </div>
+              <button
+                type="button"
+                onClick={() => setProfileData(null)}
+                aria-label="Close student profile"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-4 sm:px-6 py-4 border-b border-[#E6F0FC] dark:border-slate-800 flex items-start justify-between gap-4">
               <div>
                 <div className="text-xs font-mono-tabular text-slate-500">
                   {profileData.profile.studentCode} · {profileData.profile.course} · Assigned Teacher: {profileData.profile.teacherName}
@@ -836,14 +1109,6 @@ export function AdminStudentsTab() {
                   {profileData.profile.email || 'No email'} · {profileData.profile.mobile || 'No mobile'}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setProfileData(null)}
-                aria-label="Close student profile"
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <X className="w-5 h-5" />
-              </button>
             </div>
 
             <div className="p-6 space-y-6 max-h-[75vh] overflow-y-auto">
@@ -999,10 +1264,48 @@ export function AdminStudentsTab() {
         </div>
       )}
 
+      {bulkModalOpen && (
+        <BulkStudentImportModal
+          teachers={teachers}
+          existingCodes={students.map((s) => s.studentCode)}
+          existingUsernames={students.map((s) => s.username)}
+          onClose={() => {
+            setBulkModalOpen(false);
+            setBulkDirty(false);
+          }}
+          onRequestClose={(dirty) => {
+            const closeFn = () => {
+              setBulkModalOpen(false);
+              setBulkDirty(false);
+            };
+            if (guardAction) guardAction(closeFn, dirty);
+            else closeFn();
+          }}
+          onDirtyChange={setBulkDirty}
+          onImported={(result) => {
+            setFeedback(
+              `Bulk CSV import completed: ${result.createdCount} student${
+                result.createdCount === 1 ? '' : 's'
+              } registered${
+                result.skippedCount > 0 ? ` (${result.skippedCount} skipped)` : ''
+              }.`
+            );
+            setPage(1);
+            loadStudents();
+          }}
+        />
+      )}
+
       {detailReport && (
         <ResultDetailModal
           report={detailReport}
           onClose={() => setDetailReport(null)}
+          breadcrumbTrail={[
+            'Dashboard',
+            'Students',
+            profileData?.profile?.fullName || detailReport.studentName,
+            'Question Report',
+          ]}
         />
       )}
     </div>

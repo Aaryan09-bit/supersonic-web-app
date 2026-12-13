@@ -18,13 +18,19 @@ import {
   TrendingUp,
   Trophy,
   Clock,
-  CloudUpload,
+  CalendarClock,
+  BookOpen,
+  UsersRound,
+  RefreshCw,
 } from 'lucide-react';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { apiRequest } from '../../lib/api';
-import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { useBranding } from '../../context/BrandingContext';
+import type { AdminTestStatus, ExaminationRecord } from '../../types';
+import { ExamAttendanceModal } from './ExamAttendanceModal';
+import type { AdminTabNavigationProps } from './AdminPortal';
 
 interface DashboardData {
+  serverTimeIso?: string;
   stats: {
     totalStudents: number;
     totalTeachers: number;
@@ -64,51 +70,77 @@ interface DashboardData {
     details: string;
     createdAt: string;
   }>;
+  schedulingSummary?: {
+    totalTests: number;
+    activeCount: number;
+    scheduledCount: number;
+    lockedCount: number;
+    totalAbsentMarked: number;
+  };
+  scheduledExams?: ExaminationRecord[];
   leaderboardEnabled: boolean;
+}
+
+function adminStatusClass(status?: AdminTestStatus): string {
+  switch (status) {
+    case 'Active':
+      return 'text-emerald-700 dark:text-emerald-400';
+    case 'Published':
+    case 'Scheduled':
+      return 'text-[#1565C0] dark:text-[#64B5F6]';
+    case 'Locked':
+      return 'text-red-700 dark:text-red-400';
+    case 'Cancelled':
+      return 'text-slate-500 dark:text-slate-400 line-through';
+    case 'Completed':
+      return 'text-emerald-700 dark:text-emerald-400';
+    default:
+      return 'text-slate-600 dark:text-slate-300';
+  }
 }
 
 export function AdminDashboardTab({
   onNavigate,
+  onScheduleTest,
+  can,
+  preferences,
+  currentUser,
 }: {
   onNavigate: (tab: string) => void;
-}) {
+  onScheduleTest?: () => void;
+} & AdminTabNavigationProps) {
+  const { branding } = useBranding();
+  const canDo = (
+    module: Parameters<NonNullable<AdminTabNavigationProps['can']>>[0],
+    action: Parameters<NonNullable<AdminTabNavigationProps['can']>>[1]
+  ) => (can ? can(module, action) : true);
+  const dashboardLayout = preferences?.dashboardLayout || 'standard';
+  const canViewSubjects = canDo('subjects', 'view');
+  const canScheduleTest = canDo('tests', 'add') || canDo('test_scheduling', 'add');
+  const canViewExams =
+    canDo('tests', 'view') || canDo('test_scheduling', 'view') || canDo('attendance', 'view');
+  const canViewResults = canDo('results', 'view') || canDo('reports', 'view');
+  const canViewSettings = canDo('settings', 'view') || canDo('students', 'manage');
+  const canViewAudit = canDo('audit_logs', 'view');
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [syncNotice, setSyncNotice] = useState('');
+  const [attendanceModalExam, setAttendanceModalExam] = useState<{
+    id: number;
+    title: string;
+  } | null>(null);
 
-  useEffect(() => {
+  function loadDashboard() {
     setLoading(true);
     apiRequest<DashboardData>('/api/admin/dashboard')
       .then((res) => setData(res))
       .catch((err) => setError(err?.message || 'Failed to load dashboard.'))
       .finally(() => setLoading(false));
-  }, []);
-
-  async function handleCloudSnapshotBackup() {
-    if (!data) return;
-    if (!auth.currentUser) {
-      setSyncNotice('Sign in with Google Admin to sync cloud backup snapshots.');
-      return;
-    }
-    const snapshotId = `snapshot_${new Date().toISOString().slice(0, 10)}`;
-    const path = `instituteSnapshots/${snapshotId}`;
-    try {
-      await setDoc(doc(db, 'instituteSnapshots', snapshotId), {
-        ownerId: auth.currentUser.uid,
-        instituteName: 'SUPER SONIC COMPUTERS EDUCATION',
-        totalStudents: data.stats.totalStudents,
-        totalTeachers: data.stats.totalTeachers,
-        totalQuestions: data.stats.totalQuestions,
-        totalExams: data.stats.totalExams,
-        averageScore: data.stats.averageScore,
-        syncedAt: serverTimestamp(),
-      });
-      setSyncNotice('Cloud backup snapshot synchronized.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
   }
+
+  useEffect(() => {
+    loadDashboard();
+  }, []);
 
   if (loading) {
     return (
@@ -137,13 +169,14 @@ export function AdminDashboardTab({
     );
   }
 
-  const statCards = [
+  const allStatCards = [
     {
       label: 'Total Students',
       value: data.stats.totalStudents,
       sub: 'Registered accounts',
       icon: GraduationCap,
       tab: 'students',
+      visible: canDo('students', 'view'),
     },
     {
       label: 'Total Teachers',
@@ -151,6 +184,7 @@ export function AdminDashboardTab({
       sub: 'Active faculty',
       icon: Users,
       tab: 'teachers',
+      visible: canDo('teachers', 'view'),
     },
     {
       label: 'Total Questions',
@@ -158,6 +192,7 @@ export function AdminDashboardTab({
       sub: 'Central question bank',
       icon: FileQuestion,
       tab: 'questions',
+      visible: canDo('question_papers', 'view') || canViewSubjects,
     },
     {
       label: 'Tests Conducted',
@@ -165,6 +200,7 @@ export function AdminDashboardTab({
       sub: `Across ${data.stats.totalExams} exams`,
       icon: ClipboardCheck,
       tab: 'exams',
+      visible: canViewExams,
     },
     {
       label: 'Average Score',
@@ -172,41 +208,211 @@ export function AdminDashboardTab({
       sub: 'Institute-wide mean',
       icon: TrendingUp,
       tab: 'results',
+      visible: canViewResults,
     },
   ];
+  const statCards = allStatCards.filter((card) => card.visible);
+  const kpiGridCols =
+    statCards.length <= 2
+      ? 'sm:grid-cols-2'
+      : statCards.length === 3
+      ? 'sm:grid-cols-3'
+      : statCards.length === 4
+      ? 'sm:grid-cols-2 lg:grid-cols-4'
+      : 'sm:grid-cols-2 lg:grid-cols-5';
+
+  const scheduledTestsSection = canViewExams ? (
+      <section className={`${dashboardLayout === 'compact' ? 'p-4' : 'p-6'} rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 space-y-4`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <CalendarClock className="w-4 h-4 text-[#2196F3]" />
+              <h2 className="text-base font-bold text-[#172B4D] dark:text-white">
+                Scheduled Tests &amp; Live Attendance Monitoring
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Server-enforced 10-minute entry cutoff · Auto-absent tracking across assigned students
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadDashboard}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] rounded-lg"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('exams')}
+              className="text-xs font-semibold text-[#2196F3] hover:underline whitespace-nowrap"
+            >
+              Manage All Tests →
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead>
+              <tr className="border-b border-[#E6F0FC] dark:border-slate-800 text-slate-500 dark:text-slate-400">
+                <th className="py-2.5 pr-3 font-semibold">Test &amp; Subject</th>
+                <th className="py-2.5 px-3 font-semibold">Schedule &amp; 10m Cutoff</th>
+                <th className="py-2.5 px-3 font-semibold text-right">Assigned</th>
+                <th className="py-2.5 px-3 font-semibold text-right">Attempted</th>
+                <th className="py-2.5 px-3 font-semibold text-right">Absent</th>
+                <th className="py-2.5 px-3 font-semibold text-right">Yet to Attend</th>
+                <th className="py-2.5 px-3 font-semibold">Status</th>
+                <th className="py-2.5 pl-3 font-semibold text-right">Report</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#EEF5FD] dark:divide-slate-800/80">
+              {(data.scheduledExams || []).map((ex) => (
+                <tr key={ex.id} className="hover:bg-[#F8FBFF] dark:hover:bg-slate-800/40">
+                  <td className="py-3 pr-3 max-w-[230px]">
+                    <div className="font-semibold text-[#172B4D] dark:text-white truncate">
+                      {ex.title}
+                    </div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      {ex.subjectName} · {ex.durationMinutes} min
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 font-mono-tabular text-slate-600 dark:text-slate-300">
+                    <div>
+                      {new Date(ex.startDate).toLocaleString(undefined, {
+                        month: 'short',
+                        day: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {ex.enforceEntryWindow === false
+                        ? 'Open window'
+                        : `Cutoff: ${new Date(ex.entryDeadline || ex.startDate).toLocaleTimeString(
+                            undefined,
+                            { hour: '2-digit', minute: '2-digit' }
+                          )}`}
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono-tabular font-semibold text-[#172B4D] dark:text-white">
+                    {ex.totalAssigned ?? 0}
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono-tabular font-semibold text-[#2196F3]">
+                    {ex.attemptedCount ?? 0}
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono-tabular font-semibold text-red-600 dark:text-red-400">
+                    {ex.absentCount ?? 0}
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono-tabular font-semibold text-amber-600 dark:text-amber-400">
+                    {ex.yetToAttendCount ?? 0}
+                  </td>
+                  <td className="py-3 px-3">
+                    <span className={`font-bold ${adminStatusClass(ex.computedStatus)}`}>
+                      {ex.computedStatus || (ex.isPublished ? 'Published' : 'Scheduled')}
+                    </span>
+                  </td>
+                  <td className="py-3 pl-3 text-right">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAttendanceModalExam({ id: ex.id, title: ex.title })
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#1565C0] dark:text-[#64B5F6] bg-[#EBF5FF] dark:bg-slate-800 hover:bg-[#D9ECFF] rounded-lg whitespace-nowrap"
+                    >
+                      <UsersRound className="w-3.5 h-3.5" />
+                      Attendance
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {(!data.scheduledExams || data.scheduledExams.length === 0) && (
+                <tr>
+                  <td colSpan={8} className="py-8 text-center text-slate-500">
+                    No tests scheduled yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+  ) : null;
 
   return (
-    <div className="space-y-6">
-      {/* Top KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        {statCards.map((card) => {
-          const Icon = card.icon;
-          return (
+    <div className={dashboardLayout === 'compact' ? 'space-y-4' : 'space-y-6'}>
+      {/* Quick Admin Command Header */}
+      <div className={`${dashboardLayout === 'compact' ? 'p-4' : 'p-5'} rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 flex flex-wrap items-center justify-between gap-4`}>
+        <div>
+          <h2 className="text-base font-bold text-[#172B4D] dark:text-white">
+            {currentUser?.isSuperAdmin
+              ? 'Examination & Academic Operations'
+              : `${currentUser?.fullName || 'Administrator'} — Workspace Overview`}
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            {currentUser?.adminCode
+              ? `${currentUser.adminCode} · ${currentUser.designation || (currentUser.isSuperAdmin ? 'Super Administrator' : 'Module Administrator')} · Scope: ${currentUser.dataScope === 'own' ? 'Own Records' : 'Institute-Wide'}`
+              : 'Schedule timed tests with strict 10-minute automatic attendance & lock enforcement, or manage institute subjects.'}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {canViewSubjects && (
             <button
-              key={card.label}
               type="button"
-              onClick={() => onNavigate(card.tab)}
-              className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 hover:border-[#64B5F6] dark:hover:border-[#2196F3] transition-colors"
+              onClick={() => onNavigate('subjects')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-[#172B4D] dark:text-slate-200 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] dark:hover:bg-slate-700 border border-[#CBDDF5] dark:border-slate-700 rounded-lg whitespace-nowrap"
             >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                  {card.label}
-                </span>
-                <Icon className="w-4 h-4 text-[#2196F3]" />
-              </div>
-              <div className="mt-2.5 text-2xl font-extrabold font-mono-tabular text-[#172B4D] dark:text-white">
-                {card.value}
-              </div>
-              <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {card.sub}
-              </div>
+              <BookOpen className="w-4 h-4 text-[#2196F3]" />
+              Manage Subjects
             </button>
-          );
-        })}
+          )}
+          {canScheduleTest && (
+            <button
+              type="button"
+              onClick={() => (onScheduleTest ? onScheduleTest() : onNavigate('exams'))}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#2196F3] hover:bg-[#1976D2] rounded-lg transition-colors whitespace-nowrap"
+            >
+              <CalendarClock className="w-4 h-4" />
+              Schedule Test
+            </button>
+          )}
+        </div>
       </div>
 
+      {/* Top KPI Strip */}
+      {statCards.length > 0 && (
+        <div className={`grid grid-cols-1 ${kpiGridCols} gap-4`}>
+          {statCards.map((card) => {
+            const Icon = card.icon;
+            return (
+              <button
+                key={card.label}
+                type="button"
+                onClick={() => onNavigate(card.tab)}
+                className={`text-left ${dashboardLayout === 'compact' ? 'p-4' : 'p-5'} rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 hover:border-[#64B5F6] dark:hover:border-[#2196F3] transition-colors`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    {card.label}
+                  </span>
+                  <Icon className="w-4 h-4 text-[#2196F3]" />
+                </div>
+                <div className="mt-2.5 text-2xl font-extrabold font-mono-tabular text-[#172B4D] dark:text-white">
+                  {card.value}
+                </div>
+                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  {card.sub}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* Pending Password Reset Alert */}
-      {data.stats.pendingResets > 0 && (
+      {data.stats.pendingResets > 0 && canViewSettings && (
         <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-3">
           <div className="text-sm text-amber-900 dark:text-amber-200">
             <strong className="font-mono-tabular">{data.stats.pendingResets}</strong> pending password reset request(s) require administrator review.
@@ -221,7 +427,10 @@ export function AdminDashboardTab({
         </div>
       )}
 
+      {/* Scheduled Tests & Attendance Monitoring (top for standard/compact/operations_first) */}
+      {dashboardLayout !== 'analytics_first' && scheduledTestsSection}
       {/* Charts Row */}
+      {dashboardLayout !== 'compact' && (canViewResults || canViewSubjects || canViewExams) && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <section className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800">
           <div className="flex items-center justify-between mb-4">
@@ -258,13 +467,13 @@ export function AdminDashboardTab({
                   <Bar
                     dataKey="avgPercentage"
                     name="Avg Score %"
-                    fill="#2196F3"
+                    fill={branding.theme.primaryColor}
                     radius={[6, 6, 0, 0]}
                   />
                   <Bar
                     dataKey="avgAccuracy"
                     name="Accuracy %"
-                    fill="#64B5F6"
+                    fill={branding.theme.secondaryColor}
                     radius={[6, 6, 0, 0]}
                   />
                 </BarChart>
@@ -320,9 +529,9 @@ export function AdminDashboardTab({
                     type="monotone"
                     dataKey="avgPercentage"
                     name="Avg Score %"
-                    stroke="#2196F3"
-                    fill="#64B5F6"
-                    fillOpacity={0.35}
+                    stroke={branding.theme.primaryColor}
+                    fill={branding.theme.primaryColor}
+                    fillOpacity={0.22}
                   />
                 </AreaChart>
               </ResponsiveContainer>
@@ -330,10 +539,16 @@ export function AdminDashboardTab({
           </div>
         </section>
       </div>
+      )}
+
+      {/* Scheduled Tests below charts for Analytics-First layout */}
+      {dashboardLayout === 'analytics_first' && scheduledTestsSection}
 
       {/* Bottom Row: Top Scoring Students & Recent Activities */}
+      {(canViewResults || canViewAudit) && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <section className="lg:col-span-7 p-6 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800">
+        {canViewResults && (
+        <section className={`${canViewAudit ? 'lg:col-span-7' : 'lg:col-span-12'} p-6 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800`}>
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-2">
               <Trophy className="w-4 h-4 text-[#2196F3]" />
@@ -397,8 +612,10 @@ export function AdminDashboardTab({
             </table>
           </div>
         </section>
+        )}
 
-        <section className="lg:col-span-5 p-6 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 flex flex-col justify-between">
+        {canViewAudit && (
+        <section className={`${canViewResults ? 'lg:col-span-5' : 'lg:col-span-12'} p-6 rounded-xl bg-white dark:bg-slate-900 border border-[#DCE8F8] dark:border-slate-800 flex flex-col justify-between`}>
           <div>
             <div className="flex items-center justify-between mb-4">
               <div className="flex items-center gap-2">
@@ -409,7 +626,7 @@ export function AdminDashboardTab({
               </div>
               <button
                 type="button"
-                onClick={() => onNavigate('settings')}
+                onClick={() => onNavigate('activity-logs')}
                 className="text-xs font-semibold text-[#2196F3] hover:underline"
               >
                 Full Log
@@ -440,22 +657,18 @@ export function AdminDashboardTab({
               ))}
             </div>
           </div>
-
-          <div className="mt-5 pt-4 border-t border-[#E6F0FC] dark:border-slate-800 flex items-center justify-between gap-3">
-            <span className="text-xs text-slate-500 dark:text-slate-400">
-              {syncNotice || 'Cloud summary backup ready'}
-            </span>
-            <button
-              type="button"
-              onClick={handleCloudSnapshotBackup}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#172B4D] dark:text-slate-200 bg-[#F3F8FF] dark:bg-slate-800 hover:bg-[#E1EFFD] dark:hover:bg-slate-700 border border-[#CBDDF5] dark:border-slate-700 rounded-lg whitespace-nowrap"
-            >
-              <CloudUpload className="w-3.5 h-3.5 text-[#2196F3]" />
-              Backup Snapshot
-            </button>
-          </div>
         </section>
+        )}
       </div>
+      )}
+
+      {attendanceModalExam && (
+        <ExamAttendanceModal
+          examId={attendanceModalExam.id}
+          examTitle={attendanceModalExam.title}
+          onClose={() => setAttendanceModalExam(null)}
+        />
+      )}
     </div>
   );
 }

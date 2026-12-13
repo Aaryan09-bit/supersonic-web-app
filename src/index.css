@@ -6,17 +6,134 @@
     --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Global Dynamic Branding & Theme Tokens */
+    --app-primary: #2196F3;
+    --app-primary-text: #2196F3;
+    --app-secondary: #1565C0;
+    --app-bg: #F3F8FF;
+    --app-sidebar-bg: #FFFFFF;
+    --app-sidebar-text: #172B4D;
+    --app-sidebar-muted: #52657A;
+    --app-sidebar-hover: #F3F8FF;
+    --app-sidebar-border: #DCE8F8;
+    --app-sidebar-danger-bg: #FEF2F2;
+    --app-sidebar-danger-text: #B91C1C;
+    --app-header-bg: #FFFFFF;
+    --app-header-text: #172B4D;
+    --app-header-muted: #52657A;
+    --app-header-border: #DCE8F8;
+    --app-button-bg: #2196F3;
+    --app-button-hover: #1976D2;
+    --app-button-text: #FFFFFF;
+    --app-button-hover-text: #FFFFFF;
+    --app-card-bg: #FFFFFF;
+    --app-text: #334E68;
+    --app-heading: #172B4D;
+    --app-border: #DCE8F8;
+    --app-active-menu-bg: #EBF5FF;
+    --app-active-menu-text: #1565C0;
+    --app-login-bg: #F3F8FF;
   }
 
   body {
     font-family: var(--font-body);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    background-color: var(--app-bg);
+    color: var(--app-text);
+  }
+
+  html.dark body {
+    background-color: #020617;
+    color: #f1f5f9;
   }
 
   h1, h2, h3, h4, h5, h6 {
     font-family: var(--font-display);
     text-wrap: balance;
   }
+}
+
+/*
+ * Global Light-Mode Theme Token Bridge
+ * Maps the institute's standardized utility color tokens to live CSS variables
+ * so all 3 portals, forms, tables, modals, exam screens, and reports reflect
+ * customized theme colors immediately without affecting Dark Mode (html.dark).
+ */
+html:not(.dark) {
+  .bg-\[\#F3F8FF\] {
+    background-color: var(--app-bg);
+  }
+  .bg-\[\#F8FBFF\],
+  .bg-\[\#FAFCFF\] {
+    background-color: color-mix(in srgb, var(--app-bg) 55%, var(--app-card-bg));
+  }
+  .bg-\[\#EBF5FF\],
+  .bg-\[\#E1EFFD\] {
+    background-color: var(--app-active-menu-bg);
+  }
+  .hover\:bg-\[\#F3F8FF\]:hover,
+  .hover\:bg-\[\#F8FBFF\]:hover {
+    background-color: var(--app-bg);
+  }
+  .hover\:bg-\[\#EBF5FF\]:hover,
+  .hover\:bg-\[\#E1EFFD\]:hover,
+  .hover\:bg-\[\#D9ECFF\]:hover {
+    background-color: var(--app-active-menu-bg);
+  }
+  .bg-white {
+    background-color: var(--app-card-bg);
+  }
+  .bg-\[\#2196F3\] {
+    background-color: var(--app-button-bg);
+    color: var(--app-button-text);
+  }
+  .hover\:bg-\[\#1976D2\]:hover {
+    background-color: var(--app-button-hover);
+    color: var(--app-button-hover-text);
+  }
+  .text-\[\#2196F3\] {
+    color: var(--app-primary-text);
+  }
+  .text-\[\#1565C0\] {
+    color: var(--app-secondary);
+  }
+  .text-\[\#172B4D\] {
+    color: var(--app-heading);
+  }
+  .text-\[\#334E68\],
+  .text-slate-600 {
+    color: var(--app-text);
+  }
+  .border-\[\#DCE8F8\],
+  .border-\[\#CBDDF5\] {
+    border-color: var(--app-border);
+  }
+  .border-\[\#E6F0FC\],
+  .border-\[\#EEF5FD\] {
+    border-color: color-mix(in srgb, var(--app-border) 72%, var(--app-card-bg));
+  }
+  .divide-\[\#E6F0FC\] > :not(:last-child),
+  .divide-\[\#EEF5FD\] > :not(:last-child) {
+    border-color: color-mix(in srgb, var(--app-border) 72%, var(--app-card-bg));
+  }
+  .border-\[\#2196F3\] {
+    border-color: var(--app-primary);
+  }
+  .focus\:ring-\[\#2196F3\]:focus {
+    --tw-ring-color: var(--app-primary);
+  }
+}
+
+/* Transparent-logo checkerboard helper */
+.checkerboard-surface {
+  background-image:
+    linear-gradient(45deg, rgba(148, 163, 184, 0.16) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(148, 163, 184, 0.16) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(148, 163, 184, 0.16) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(148, 163, 184, 0.16) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
 }
 
 .font-display {
@@ -30,6 +147,19 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Individual Admin Table Density Preferences */
+[data-table-density="compact"] table th,
+[data-table-density="compact"] table td {
+  padding-top: 0.45rem !important;
+  padding-bottom: 0.45rem !important;
+}
+
+[data-table-density="spacious"] table th,
+[data-table-density="spacious"] table td {
+  padding-top: 1.05rem !important;
+  padding-bottom: 1.05rem !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
